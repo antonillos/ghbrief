@@ -1,0 +1,254 @@
+#![recursion_limit = "256"]
+
+#[cfg(unix)]
+mod unix_ci_tests {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use ghbrief::{
+        Ghbrief,
+        ci::{CiFailuresInput, ci_failures_with_gh},
+    };
+    use rmcp::handler::server::wrapper::Parameters;
+    use serde_json::{Value, json};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn write_mock_gh(script_body: &str) -> (PathBuf, PathBuf) {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ghbrief_ci_{}_{}", std::process::id(), id));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        let script = dir.join("gh");
+        fs::write(&script, format!("#!/bin/sh\nset -eu\n{script_body}\n"))
+            .expect("write mock gh script");
+        let mut perms = fs::metadata(&script).expect("stat mock gh").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod mock gh");
+        (dir, script)
+    }
+
+    fn base_input() -> CiFailuresInput {
+        CiFailuresInput {
+            owner: "octocat".into(),
+            repo: "example".into(),
+            number: 7,
+            host: None,
+            attempts: None,
+            error_patterns: None,
+        }
+    }
+
+    fn graphql_reply() -> String {
+        json!({
+            "data": {
+                "viewer": { "login": "reviewer-user" },
+                "repository": {
+                    "pullRequest": {
+                        "number": 7,
+                        "url": "https://github.com/octocat/example/pull/7",
+                        "headRefName": "feat/ci",
+                        "headRefOid": "a".repeat(40),
+                        "commit": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": "a".repeat(40),
+                                    "checkSuites": {
+                                        "totalCount": 2,
+                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                        "nodes": [
+                                            suite_node(101, "E2E Karate / Local", "FAILURE"),
+                                            suite_node(102, "Lint", "SUCCESS")
+                                        ]
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn suite_node(run_id: i64, job_name: &str, conclusion: &str) -> Value {
+        json!({
+            "workflowRun": {
+                "databaseId": run_id,
+                "runAttempt": 1,
+                "runNumber": 3,
+                "url": format!("https://example/run/{run_id}")
+            },
+            "checkRuns": {
+                "totalCount": 1,
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": [{
+                    "databaseId": run_id + 1000,
+                    "name": job_name,
+                    "title": job_name,
+                    "status": "completed",
+                    "conclusion": conclusion,
+                    "startedAt": "2026-11-30T20:16:58Z",
+                    "completedAt": "2026-11-30T20:28:42Z",
+                    "detailsUrl": format!("https://example/job/{}", run_id + 1000)
+                }]
+            }
+        })
+    }
+
+    fn job_log() -> String {
+        [
+            "\u{feff}2026-11-30T20:16:58.1902812Z Current runner version: '2.338.2'",
+            "2026-11-30T20:21:57.6206774Z Cannot decode Avro fixture a/x.json: Expected field name not found: plan_target_date",
+            "2026-11-30T20:28:42.1924695Z >>> failed features:",
+            "2026-11-30T20:28:42.1925416Z Cannot decode Avro fixture a/x.json: Expected field name not found: plan_target_date",
+            "2026-11-30T20:28:42.1926276Z classpath:features/general-quality-plan-v2/stories-smoke.feature:90",
+            "2026-11-30T20:28:42.1926769Z <<<",
+            "2026-11-30T20:28:42.1923185Z features:    35 | skipped:   11 | efficiency: 0.98",
+            "2026-11-30T20:28:42.1923825Z scenarios:  620 | passed:   619 | failed: 1",
+            "##[error]Process completed with exit code 1.",
+        ]
+        .join("\n")
+    }
+
+    fn mock_script(gql: &str, log: &str) -> String {
+        format!(
+            "if [ \"$1\" = \"auth\" ]; then\n  printf '%s\\n' '{auth}'\nelif [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n  printf '%s\\n' '{gql}'\nelif [ \"$1\" = \"api\" ]; then\n  printf '%s\\n' '{log}'\nelse\n  exit 9\nfi",
+            auth = json!({ "hosts": { "github.com": [ { "active": true, "login": "reviewer-user" } ] } })
+                .to_string()
+                .replace('\'', "'\\''"),
+            gql = gql.replace('\'', "'\\''"),
+            log = log.replace('\'', "'\\''"),
+        )
+    }
+
+    #[tokio::test]
+    async fn extracts_summary_failure_block_and_error_matches() {
+        let script = mock_script(&graphql_reply(), &job_log());
+        let (dir, gh_path) = write_mock_gh(&script);
+        let result = ci_failures_with_gh(base_input(), &gh_path)
+            .await
+            .expect("ci failures succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        let failing = result["failingJobs"].as_array().unwrap();
+        assert_eq!(failing.len(), 1);
+        assert_eq!(failing[0]["name"], "E2E Karate / Local");
+        assert_eq!(failing[0]["conclusion"], "FAILURE");
+        assert_eq!(failing[0]["workflowRunId"], 101);
+
+        let evidence = &result["jobLogs"][0]["evidence"];
+        let summary_text = evidence["summary"]["text"].as_array().unwrap();
+        assert_eq!(
+            summary_text[1],
+            "scenarios:  620 | passed:   619 | failed: 1"
+        );
+
+        let block = &evidence["failureBlock"];
+        assert_eq!(block["marker"], "failed features:");
+        let text = block["text"].as_str().unwrap();
+        assert!(text.contains("Cannot decode Avro fixture"));
+        assert!(text.contains("<<<"));
+
+        let matches = evidence["errorMatches"].as_array().unwrap();
+        assert!(!matches.is_empty());
+        assert!(matches.iter().all(|m| m["matched"].as_str().is_some()));
+    }
+
+    #[tokio::test]
+    async fn reports_no_failures_when_all_checks_pass() {
+        let all_green = json!({
+            "data": {
+                "viewer": { "login": "reviewer-user" },
+                "repository": {
+                    "pullRequest": {
+                        "number": 7,
+                        "url": "https://github.com/octocat/example/pull/7",
+                        "headRefName": "feat/ci",
+                        "headRefOid": "a".repeat(40),
+                        "commit": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": "a".repeat(40),
+                                    "checkSuites": {
+                                        "totalCount": 1,
+                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                        "nodes": [suite_node(201, "Lint", "SUCCESS")]
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let script = mock_script(&all_green, &job_log());
+        let (dir, gh_path) = write_mock_gh(&script);
+        let result = ci_failures_with_gh(base_input(), &gh_path)
+            .await
+            .expect("ci failures succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(result["failingJobs"], json!([]));
+        assert!(result["message"].as_str().is_some());
+        assert!(result["jobLogs"].is_null());
+    }
+
+    #[tokio::test]
+    async fn honors_error_patterns_and_attempt_limit() {
+        let script = mock_script(&graphql_reply(), &job_log());
+        let (dir, gh_path) = write_mock_gh(&script);
+        let mut input = base_input();
+        input.attempts = Some(0);
+        assert!(input.validate("github.com").is_err());
+        input.attempts = Some(11);
+        assert!(input.validate("github.com").is_err());
+        input.attempts = None;
+        input.error_patterns = Some(vec!["plan_target_date".into()]);
+        let result = ci_failures_with_gh(input, &gh_path)
+            .await
+            .expect("ci failures succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        let matches = result["jobLogs"][0]["evidence"]["errorMatches"]
+            .as_array()
+            .unwrap()
+            .to_vec();
+        assert!(matches.iter().all(|m| m["matched"] == "plan_target_date"));
+        assert_eq!(matches.len(), 2);
+        for entry in &matches {
+            let context = entry["context"].as_array().unwrap();
+            assert!(context.len() >= 3 || matches.len() == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_ci_failures_returns_structured_error_when_saturated() {
+        let server = Ghbrief::new(0);
+        let call = server.ci_failures(Parameters(base_input())).await;
+        assert_eq!(call.is_error, Some(true));
+        assert_eq!(
+            call.structured_content,
+            Some(json!({ "message": "Too many concurrent requests. Retry shortly." }))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_bad_inputs() {
+        let mut bad = base_input();
+        bad.owner = "../bad".into();
+        assert!(bad.validate("github.com").is_err());
+
+        let mut empty_patterns = base_input();
+        empty_patterns.error_patterns = Some(vec![]);
+        assert!(empty_patterns.validate("github.com").is_err());
+
+        let mut blank_pattern = base_input();
+        blank_pattern.error_patterns = Some(vec!["   ".into()]);
+        assert!(blank_pattern.validate("github.com").is_err());
+    }
+}

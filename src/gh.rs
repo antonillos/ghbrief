@@ -200,6 +200,49 @@ pub async fn run_gh<T: DeserializeOwned>(
         .map_err(|_| format!("GitHub CLI returned invalid JSON while {operation}."))
 }
 
+pub async fn run_gh_text(
+    gh_bin: &Path,
+    args: &[impl AsRef<OsStr>],
+    operation: &str,
+) -> Result<String, String> {
+    let mut command = Command::new(gh_bin);
+    command
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(COMMAND_TIMEOUT, command.output())
+        .await
+        .map_err(|_| format!("GitHub CLI timed out while {operation}."))?
+        .map_err(|error| map_spawn_error(&error, operation))?;
+    if !output.status.success() {
+        return Err(format!(
+            "GitHub CLI failed while {operation} ({}). Check authentication, repository access and rate limits.",
+            output.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Strip a leading Actions log timestamp such as
+/// `2026-11-30T20:28:42.1924695Z ` (28 characters plus one space) and the BOM
+/// GitHub prepends to the first line.
+pub fn log_body(line: &str) -> &str {
+    let without_bom = line.trim_start_matches('\u{feff}');
+    let is_timestamped = without_bom
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_digit())
+        && without_bom.len() > 29;
+    if is_timestamped {
+        &without_bom[29..]
+    } else {
+        without_bom
+    }
+}
+
 fn map_spawn_error(error: &std::io::Error, operation: &str) -> String {
     if error.kind() == ErrorKind::NotFound {
         "Install GitHub CLI (gh) and make it available on PATH.".into()

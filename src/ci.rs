@@ -1,0 +1,421 @@
+use std::{collections::BTreeMap, path::Path};
+
+use rmcp::schemars::{self, JsonSchema};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::gh::{
+    active_login, log_body, normalize_host, run_gh, run_gh_text, validate_repo_target,
+    verify_graphql_viewer,
+};
+
+const QUERY: &str = include_str!("ci.graphql");
+
+/// Character budget per extracted block so replies stay compact on long logs.
+const BLOCK_LIMIT: usize = 4000;
+/// Log lines kept around each matched error signature.
+const ERROR_CONTEXT_LINES: usize = 2;
+/// Maximum error matches reported per failing job.
+const ERROR_MATCH_LIMIT: usize = 10;
+/// Maximum attempts kept per failing job name, most recent first.
+const MAX_ATTEMPTS: u32 = 10;
+/// Attempt count used when the caller omits `attempts`.
+const DEFAULT_ATTEMPTS: u32 = 3;
+/// Defensive reading cap for one job log.
+const LOG_LINE_LIMIT: usize = 40_000;
+/// Conclusions treated as failures for the job's latest attempt.
+const FAILING_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED"];
+
+/// Default substring filters applied to log lines without their timestamp.
+const DEFAULT_PATTERNS: &[&str] = &[
+    "Cannot decode",
+    "Expected field name not found",
+    "BUILD FAILURE",
+    "Failing scenarios",
+    ">>> failed features",
+    "<<< FAILURE",
+    "AssertionFailedError",
+    "[ERROR]",
+    "Process completed with exit code",
+];
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CiFailuresInput {
+    pub owner: String,
+    pub repo: String,
+    /// Pull request number.
+    /// @format int32 @integer
+    pub number: i64,
+    /// GitHub hostname. Defaults to github.com.
+    pub host: Option<String>,
+    /// How many recent attempts of each failing job to include. Defaults to 3.
+    /// @format int32 @integer
+    pub attempts: Option<u32>,
+    /// Replaces the default substring filters matched against log lines
+    /// without the timestamp prefix. Supply between 1 and 10 entries.
+    pub error_patterns: Option<Vec<String>>,
+}
+
+impl CiFailuresInput {
+    pub fn validate(&self, host: &str) -> Result<(), String> {
+        validate_repo_target(&self.owner, &self.repo, host)?;
+        if let Some(attempts) = self.attempts
+            && !(1..=MAX_ATTEMPTS).contains(&attempts)
+        {
+            return Err(format!("Supply attempts between 1 and {MAX_ATTEMPTS}."));
+        }
+        if let Some(patterns) = &self.error_patterns {
+            validate_patterns(patterns)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_patterns(patterns: &[String]) -> Result<(), String> {
+    if patterns.is_empty() || patterns.len() > 10 {
+        return Err("Supply between 1 and 10 error_patterns.".into());
+    }
+    if patterns.iter().any(|pattern| pattern.trim().is_empty()) {
+        return Err("Supply non-empty error_patterns entries.".into());
+    }
+    Ok(())
+}
+
+pub async fn ci_failures(input: CiFailuresInput) -> Result<Value, String> {
+    ci_failures_with_gh(input, Path::new("gh")).await
+}
+
+pub async fn ci_failures_with_gh(input: CiFailuresInput, gh_bin: &Path) -> Result<Value, String> {
+    let host = normalize_host(input.host.as_deref());
+    input.validate(&host)?;
+    let login = active_login(gh_bin, &host).await?;
+    let response: Value = run_gh(
+        gh_bin,
+        &graphql_args(&input, &host),
+        "reading pull request checks",
+    )
+    .await?;
+    let data = verify_graphql_viewer(&response, &login, "reading pull request checks")?;
+    let pull = &data["repository"]["pullRequest"];
+    let commit = &pull["commit"]["nodes"][0]["commit"];
+    if !commit["oid"].is_string() {
+        return Err("Pull request head commit is unavailable.".into());
+    }
+    assemble_reply(&input, gh_bin, &host, &login, pull, commit).await
+}
+
+fn graphql_args(input: &CiFailuresInput, host: &str) -> Vec<String> {
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "--hostname".into(),
+        host.to_owned(),
+        "-f".into(),
+        format!("query={QUERY}"),
+        "-f".into(),
+        format!("owner={}", input.owner),
+        "-f".into(),
+        format!("repo={}", input.repo),
+        "-F".into(),
+        format!("number={}", input.number),
+    ]
+}
+
+async fn assemble_reply(
+    input: &CiFailuresInput,
+    gh_bin: &Path,
+    host: &str,
+    login: &str,
+    pull: &Value,
+    commit: &Value,
+) -> Result<Value, String> {
+    let jobs = flatten_check_runs(commit["checkSuites"]["nodes"].as_array());
+    let failing = select_failing_attempts(&jobs, input.attempts.unwrap_or(DEFAULT_ATTEMPTS));
+    let mut reply = json!({
+        "host": host,
+        "viewer": login,
+        "pullRequest": pr_head(pull, commit, input.number),
+        "failingJobs": failing,
+        "hasMoreSuites": commit["checkSuites"]["pageInfo"]["hasNextPage"],
+    });
+    if failing.is_empty() {
+        reply["message"] = json!("No failed jobs found on the head commit check suites.");
+        return Ok(reply);
+    }
+    reply["jobLogs"] = json!(
+        collect_job_logs(
+            gh_bin,
+            host,
+            &input.owner,
+            &input.repo,
+            &failing,
+            &input.error_patterns,
+        )
+        .await
+    );
+    Ok(reply)
+}
+
+fn pr_head(pull: &Value, commit: &Value, number: i64) -> Value {
+    json!({
+        "number": number,
+        "url": pull["url"],
+        "headRefName": pull["headRefName"],
+        "headRefOid": commit["oid"],
+    })
+}
+
+/// Flatten every check run of every check suite, attaching the workflow run
+/// id shared by the suite so REST calls can target one job directly. Suites
+/// without a workflow run keep no id and cannot produce job log evidence.
+fn flatten_check_runs(suites: Option<&Vec<Value>>) -> Vec<Value> {
+    let mut jobs = Vec::new();
+    for suite in suites.unwrap_or(&Vec::new()) {
+        append_suite_jobs(&mut jobs, suite);
+    }
+    jobs
+}
+
+fn append_suite_jobs(jobs: &mut Vec<Value>, suite: &Value) {
+    let run = &suite["workflowRun"];
+    for check in suite["checkRuns"]["nodes"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+    {
+        let mut job = check.clone();
+        if let Some(map) = job.as_object_mut() {
+            map.insert("suiteConclusion".into(), json!(suite["conclusion"]));
+            if let Some(run_id) = run["databaseId"].as_i64() {
+                map.insert("workflowRunId".into(), json!(run_id));
+                map.insert("runAttempt".into(), json!(run["runAttempt"]));
+            }
+        }
+        jobs.push(job);
+    }
+}
+
+/// Group checks by job name, keep the newest `attempts` of each, and return
+/// every attempt whose job's latest attempt ended in a failing conclusion.
+fn select_failing_attempts(jobs: &[Value], attempts: u32) -> Vec<Value> {
+    let grouped = group_by_name(jobs);
+    let mut failing = Vec::new();
+    for attempts_of_name in grouped.into_values() {
+        if latest_is_failing(&attempts_of_name) {
+            failing.extend(recent_attempts(attempts_of_name, attempts));
+        }
+    }
+    failing
+}
+
+fn group_by_name(jobs: &[Value]) -> BTreeMap<String, Vec<Value>> {
+    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for job in jobs {
+        let name = job["name"].as_str().unwrap_or_default().to_owned();
+        grouped.entry(name).or_default().push(job.clone());
+    }
+    grouped
+}
+
+fn latest_is_failing(attempts: &[Value]) -> bool {
+    let latest = newest_first(attempts).first().cloned().unwrap_or_default();
+    conclusion_is_failing(&latest)
+}
+
+/// A run counts as failing when its own conclusion fails or, for completed
+/// suites whose workflow run vanished (aggregated checks), the suite failed.
+fn conclusion_is_failing(job: &Value) -> bool {
+    if FAILING_CONCLUSIONS.contains(&job["conclusion"].as_str().unwrap_or_default()) {
+        return true;
+    }
+    job["conclusion"].is_null()
+        && job["status"].as_str() == Some("COMPLETED")
+        && job["suiteConclusion"].as_str() == Some("FAILURE")
+}
+
+fn recent_attempts(mut attempts: Vec<Value>, limit: u32) -> Vec<Value> {
+    attempts = newest_first(&attempts);
+    attempts.truncate(limit as usize);
+    attempts
+}
+
+fn newest_first(attempts: &[Value]) -> Vec<Value> {
+    let mut sorted: Vec<Value> = attempts.to_vec();
+    sorted.sort_unstable_by(|a, b| {
+        b["completedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(a["completedAt"].as_str().unwrap_or_default())
+    });
+    sorted
+}
+
+/// Download each failing job's log via REST and extract in-process evidence:
+/// the final test summary, the delimited failure block, and error matches.
+async fn collect_job_logs(
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    jobs: &[Value],
+    patterns: &Option<Vec<String>>,
+) -> Vec<Value> {
+    let mut logs = Vec::new();
+    for job in jobs {
+        let Some(job_id) = job["databaseId"].as_i64() else {
+            continue;
+        };
+        logs.push(job_log_entry(gh_bin, host, owner, repo, job, job_id, patterns).await);
+    }
+    logs
+}
+
+async fn job_log_entry(
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    job: &Value,
+    job_id: i64,
+    patterns: &Option<Vec<String>>,
+) -> Value {
+    let args = log_args(host, owner, repo, job_id);
+    let (availability, evidence) =
+        match run_gh_text(gh_bin, &args, "downloading the failing job log").await {
+            Ok(text) => ("available", extract_log_evidence(&text, patterns)),
+            Err(message) => ("unavailable", json!({ "error": message })),
+        };
+    json!({
+        "jobId": job_id,
+        "jobName": job["name"],
+        "runAttempt": job["runAttempt"],
+        "logAvailability": availability,
+        "evidence": evidence,
+    })
+}
+
+fn log_args(host: &str, owner: &str, repo: &str, job_id: i64) -> Vec<String> {
+    vec![
+        "api".into(),
+        "--hostname".into(),
+        host.to_owned(),
+        "--allow-escape-sequences".into(),
+        format!("repos/{owner}/{repo}/actions/jobs/{job_id}/logs"),
+    ]
+}
+
+fn extract_log_evidence(text: &str, patterns: &Option<Vec<String>>) -> Value {
+    let lines: Vec<&str> = text.lines().take(LOG_LINE_LIMIT).collect();
+    json!({
+        "summary": test_summary(&lines),
+        "failureBlock": delimited_failure_block(&lines),
+        "errorMatches": error_matches(&lines, active_patterns(patterns)),
+    })
+}
+
+fn active_patterns(patterns: &Option<Vec<String>>) -> Vec<String> {
+    match patterns {
+        Some(custom) => custom.clone(),
+        None => DEFAULT_PATTERNS.iter().map(|p| (*p).to_owned()).collect(),
+    }
+}
+
+/// Keep the last complete test summary: the latest `scenarios:` line and the
+/// `features:` line that precedes it, matching runners like Karate or Surefire.
+fn test_summary(lines: &[&str]) -> Value {
+    let Some(scenario_at) = (0..lines.len())
+        .rev()
+        .find(|&i| log_body(lines[i]).starts_with("scenarios:"))
+    else {
+        return Value::Null;
+    };
+    let feature_at = (0..scenario_at)
+        .rev()
+        .find(|&i| log_body(lines[i]).starts_with("features:"));
+    match feature_at {
+        Some(feature_at) => json!({
+            "lineNumber": scenario_at + 1,
+            "text": [log_body(lines[feature_at]), log_body(lines[scenario_at])],
+        }),
+        None => json!({
+            "lineNumber": scenario_at + 1,
+            "text": [log_body(lines[scenario_at])],
+        }),
+    }
+}
+
+/// Return the last delimited block such as `>>> failed features:` ... `<<<`.
+fn delimited_failure_block(lines: &[&str]) -> Value {
+    let Some((start, marker)) = last_block_start(lines) else {
+        return Value::Null;
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| log_body(line) == "<<<")
+        .map(|offset| start + 1 + offset)
+        .unwrap_or(lines.len().min(start + 20));
+    json!({
+        "startLine": start + 1,
+        "endLine": end,
+        "marker": marker,
+        "text": clipped_block(&lines[start..=end.min(lines.len() - 1)]),
+    })
+}
+
+fn last_block_start(lines: &[&str]) -> Option<(usize, String)> {
+    (0..lines.len())
+        .rev()
+        .filter_map(|i| block_marker(lines[i]).map(|marker| (i, marker)))
+        .next()
+}
+
+fn block_marker(line: &str) -> Option<String> {
+    let body = log_body(line);
+    body.starts_with(">>>")
+        .then(|| body.trim_start_matches(">>>").trim().to_owned())
+}
+
+fn clipped_block(lines: &[&str]) -> String {
+    let mut text = lines.join("\n");
+    if text.len() > BLOCK_LIMIT {
+        text.truncate(BLOCK_LIMIT);
+        text.push_str("\n... (truncated)");
+    }
+    text
+}
+
+/// Report up to `ERROR_MATCH_LIMIT` matches for the active filters, each with
+/// body, line number and a few context lines around the signature.
+fn error_matches(lines: &[&str], patterns: Vec<String>) -> Value {
+    let mut matches = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if matches.len() >= ERROR_MATCH_LIMIT {
+            break;
+        }
+        if let Some(matched) = matched_pattern(log_body(line), &patterns) {
+            matches.push(json!({
+                "lineNumber": index + 1,
+                "matched": matched,
+                "text": log_body(line),
+                "context": context_around(lines, index),
+            }));
+        }
+    }
+    json!(matches)
+}
+
+fn matched_pattern(body: &str, patterns: &[String]) -> Option<String> {
+    patterns
+        .iter()
+        .find(|pattern| body.contains(pattern.as_str()))
+        .cloned()
+}
+
+fn context_around(lines: &[&str], index: usize) -> Vec<String> {
+    let start = index.saturating_sub(ERROR_CONTEXT_LINES);
+    let end = (index + ERROR_CONTEXT_LINES).min(lines.len().saturating_sub(1));
+    lines[start..=end]
+        .iter()
+        .map(|line| log_body(line).to_owned())
+        .collect()
+}

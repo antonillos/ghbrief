@@ -1,9 +1,11 @@
+pub mod ci;
 pub mod dispatch;
 pub mod gh;
 pub mod reconcile;
 pub mod review;
 pub mod triage;
 
+use ci::{CiFailuresInput, ci_failures};
 use dispatch::{DispatchScanInput, dispatch_scan};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
@@ -84,6 +86,21 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(issue_triage_bundle(input).await)
+    }
+
+    #[tool(
+        description = "Read failing CI jobs on a pull request head with extracted log evidence: final test summary, delimited failure block and error signature matches with context.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn ci_failures(
+        &self,
+        Parameters(input): Parameters<CiFailuresInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(ci_failures(input).await)
     }
 
     #[tool(

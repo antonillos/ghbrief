@@ -1,0 +1,45 @@
+query($owner: String!, $repo: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      number
+      url
+      headRefName
+      headRefOid
+      commit: commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            checkSuites(first: 50) {
+              totalCount
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                conclusion
+                workflowRun {
+                  databaseId
+                  runAttempt
+                  runNumber
+                  url
+                }
+                checkRuns(first: 50) {
+                  totalCount
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    databaseId
+                    name
+                    title
+                    status
+                    conclusion
+                    startedAt
+                    completedAt
+                    detailsUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,10 +1,10 @@
 # ghbrief
 
-A local Rust MCP server for compact GitHub pull request review, dispatch, issue triage, and verdict reconciliation.
+A local Rust MCP server for compact GitHub pull request review, dispatch, issue triage, verdict reconciliation and CI failure diagnosis.
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, or `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
+Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, or `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
 
 ## `pr_review_bundle`
 
@@ -54,4 +54,15 @@ Idempotently reconciles review-status reactions and superseded verdict comment v
 
 - **`status_reaction`:** `"eyes"`, `"+1"` (`"thumbs_up"`), `"-1"` (`"thumbs_down"`), `"confused"`, or `"clear"`. Removes any conflicting reaction in the managed status set (`EYES`, `THUMBS_UP`, `THUMBS_DOWN`, `CONFUSED`) via GraphQL `removeReaction`, leaves unrelated reactions (such as `HEART`) untouched, and adds the target reaction if missing.
 - **`minimize_comment_ids` / `unminimize_comment_ids`:** GraphQL comment node IDs (`IC_...`). Verifies each comment belongs to the target `owner/repo#number`, is authored by `viewer`, and has `viewerCanMinimize: true`. Minimizes with classifier `OUTDATED` and only unminimizes comments whose existing `minimizedReason` is `outdated`, preserving any other moderation reason.
+
+## `ci_failures`
+
+Replaces the check-run hunting and full tail dumps of failed CI jobs with one call. Groups head-commit checks, selects jobs whose latest attempt failed (including completed suites whose aggregated check carries the suite `FAILURE`), and downloads only those jobs' logs, extracting evidence inside the binary (never the full log into the chat):
+
+- **`failingJobs`:** grouped check runs, newest attempts first (`attempts`, default 3), with `conclusion`, `status`, `completedAt`, `workflowRunId`, `runAttempt`, and `suiteConclusion`.
+- **`summary`:** the last `features:`/`scenarios:` pair of the log (Karate, Surefire and similar runners), trimmed of Actions timestamps.
+- **`failureBlock`:** the last delimited block such as `>>> failed features:` ... `<<<` (or any `>>> ...` marker), clamped to a 4 KB budget.
+- **`errorMatches`:** up to 10 matches of substring filters against timestamp-less log lines, each with line number, matched pattern and 2 lines of context on either side. `error_patterns` replaces the default set (`Cannot decode`, `Expected field name not found`, `BUILD FAILURE`, `Failing scenarios`, `>>> failed features`, `<<< FAILURE`, `AssertionFailedError`, `[ERROR]`, `Process completed with exit code`).
+- **`logAvailability`:** `"available"` or `"unavailable"` per job; aggregated checks without their own log report `unavailable` with the error reason.
+- **`hasMoreSuites`:** when head-commit check suites exceed one page of 50.
 
