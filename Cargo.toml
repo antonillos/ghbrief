@@ -3,6 +3,10 @@ name = "ghbrief"
 version = "0.1.0"
 edition = "2024"
 
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+
 [dependencies]
 rmcp = { version = "3", features = ["transport-io"] }
 serde = { version = "1", features = ["derive"] }

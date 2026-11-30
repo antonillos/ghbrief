@@ -14,8 +14,10 @@ mod unix_cli_tests {
         review::{ReviewInput, review_bundle_with_gh},
     };
     use rmcp::handler::server::wrapper::Parameters;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
+    const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
+    const BASE_SHA: &str = "2222222222222222222222222222222222222222";
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     fn write_mock_gh(script_body: &str) -> (PathBuf, PathBuf) {
@@ -45,12 +47,98 @@ mod unix_cli_tests {
         }
     }
 
-    #[tokio::test]
-    async fn initial_page_assembles_bundle_filters_noise_and_picks_latest_copilot_review() {
-        let head_sha = "1111111111111111111111111111111111111111";
-        let base_sha = "2222222222222222222222222222222222222222";
+    fn sample_comments_fixture() -> Value {
+        json!({
+            "nodes": [
+                {
+                    "id": "IC_1",
+                    "url": "https://github.com/octocat/example/pull/7#issuecomment-1",
+                    "author": { "__typename": "User", "login": "reviewer-user" },
+                    "body": "/deploy-preview",
+                    "isMinimized": false,
+                    "minimizedReason": null,
+                    "viewerCanMinimize": true
+                },
+                {
+                    "id": "IC_2",
+                    "url": "https://github.com/octocat/example/pull/7#issuecomment-2",
+                    "author": { "__typename": "Bot", "login": "chatops-helper" },
+                    "body": "Reply to <a href=\"https://github.com/octocat/example/pull/7#issuecomment-1\">cmd</a>",
+                    "isMinimized": false,
+                    "minimizedReason": null,
+                    "viewerCanMinimize": false
+                },
+                {
+                    "id": "IC_3",
+                    "url": "https://github.com/octocat/example/pull/7#issuecomment-3",
+                    "author": { "__typename": "User", "login": "author-user" },
+                    "body": "> Prior finding\n\nUpdated in latest commit.",
+                    "isMinimized": false,
+                    "minimizedReason": null,
+                    "viewerCanMinimize": false
+                }
+            ],
+            "pageInfo": { "hasPreviousPage": false, "startCursor": null }
+        })
+    }
 
-        let graphql_payload = json!({
+    fn sample_threads_fixture() -> Value {
+        json!({
+            "nodes": [
+                {
+                    "id": "PRRT_resolved",
+                    "path": "src/lib.rs",
+                    "line": 10,
+                    "originalLine": 10,
+                    "isResolved": true,
+                    "isOutdated": false,
+                    "comments": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } }
+                },
+                {
+                    "id": "PRRT_open",
+                    "path": "src/lib.rs",
+                    "line": 24,
+                    "originalLine": 22,
+                    "isResolved": false,
+                    "isOutdated": false,
+                    "comments": {
+                        "nodes": [{
+                            "databaseId": 101,
+                            "url": "https://github.com/octocat/example/pull/7#discussion_r101",
+                            "author": { "login": "reviewer-user" },
+                            "body": "[major] Check error propagation.",
+                            "createdAt": "2026-11-30T11:00:00Z"
+                        }],
+                        "pageInfo": { "hasNextPage": false, "endCursor": null }
+                    }
+                }
+            ],
+            "pageInfo": { "hasNextPage": false, "endCursor": null }
+        })
+    }
+
+    fn sample_head_fixture() -> Value {
+        json!({
+            "nodes": [{
+                "commit": {
+                    "oid": HEAD_SHA,
+                    "statusCheckRollup": {
+                        "state": "FAILURE",
+                        "contexts": {
+                            "nodes": [
+                                { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/1" },
+                                { "__typename": "CheckRun", "name": "e2e", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://example.com/2" }
+                            ],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        }
+                    }
+                }
+            }]
+        })
+    }
+
+    fn sample_graphql_fixture() -> Value {
+        json!({
             "data": {
                 "viewer": { "login": "reviewer-user" },
                 "repository": {
@@ -64,162 +152,40 @@ mod unix_cli_tests {
                         "mergeable": "MERGEABLE",
                         "reviewDecision": "REVIEW_REQUIRED",
                         "author": { "login": "author-user" },
-                        "viewerReactions": [
-                            { "content": "EYES", "viewerHasReacted": true }
-                        ],
+                        "viewerReactions": [{ "content": "EYES", "viewerHasReacted": true }],
                         "baseRefName": "main",
-                        "baseRefOid": base_sha,
+                        "baseRefOid": BASE_SHA,
                         "headRefName": "feat/cache",
-                        "headRefOid": head_sha,
-                        "baseRef": { "target": { "oid": base_sha } },
-                        "copilotReview": {
-                            "nodes": [{
-                                "author": { "login": "copilot-pull-request-reviewer" },
-                                "state": "COMMENTED",
-                                "submittedAt": "2026-11-30T10:00:00Z",
-                                "url": "https://github.com/octocat/example/pull/7#pullrequestreview-1",
-                                "body": "Older review",
-                                "commit": { "oid": head_sha }
-                            }]
-                        },
-                        "copilotBotReview": {
-                            "nodes": [{
-                                "author": { "login": "copilot-pull-request-reviewer[bot]" },
-                                "state": "COMMENTED",
-                                "submittedAt": "2026-11-30T12:00:00Z",
-                                "url": "https://github.com/octocat/example/pull/7#pullrequestreview-2",
-                                "body": "Newer review",
-                                "commit": { "oid": head_sha }
-                            }]
-                        },
-                        "viewerComments": {
-                            "nodes": [
-                                {
-                                    "id": "IC_1",
-                                    "url": "https://github.com/octocat/example/pull/7#issuecomment-1",
-                                    "author": { "__typename": "User", "login": "reviewer-user" },
-                                    "body": "/deploy-preview",
-                                    "isMinimized": false,
-                                    "minimizedReason": null,
-                                    "viewerCanMinimize": true
-                                },
-                                {
-                                    "id": "IC_2",
-                                    "url": "https://github.com/octocat/example/pull/7#issuecomment-2",
-                                    "author": { "__typename": "Bot", "login": "chatops-helper" },
-                                    "body": "Reply to <a href=\"https://github.com/octocat/example/pull/7#issuecomment-1\">cmd</a>",
-                                    "isMinimized": false,
-                                    "minimizedReason": null,
-                                    "viewerCanMinimize": false
-                                },
-                                {
-                                    "id": "IC_3",
-                                    "url": "https://github.com/octocat/example/pull/7#issuecomment-3",
-                                    "author": { "__typename": "User", "login": "author-user" },
-                                    "body": "> Prior finding\n\nUpdated in latest commit.",
-                                    "isMinimized": false,
-                                    "minimizedReason": null,
-                                    "viewerCanMinimize": false
-                                }
-                            ],
-                            "pageInfo": { "hasPreviousPage": false, "startCursor": null }
-                        },
-                        "viewerReview": {
-                            "nodes": [{
-                                "state": "COMMENTED",
-                                "submittedAt": "2026-11-30T11:00:00Z",
-                                "url": "https://github.com/octocat/example/pull/7#pullrequestreview-10",
-                                "commit": { "oid": head_sha }
-                            }]
-                        },
-                        "closingIssuesReferences": {
-                            "nodes": [{ "number": 3, "url": "https://github.com/octocat/example/issues/3", "state": "OPEN" }],
-                            "pageInfo": { "hasNextPage": false, "endCursor": null }
-                        },
-                        "reviewThreads": {
-                            "nodes": [
-                                {
-                                    "id": "PRRT_resolved",
-                                    "path": "src/lib.rs",
-                                    "line": 10,
-                                    "originalLine": 10,
-                                    "isResolved": true,
-                                    "isOutdated": false,
-                                    "comments": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } }
-                                },
-                                {
-                                    "id": "PRRT_open",
-                                    "path": "src/lib.rs",
-                                    "line": 24,
-                                    "originalLine": 22,
-                                    "isResolved": false,
-                                    "isOutdated": false,
-                                    "comments": {
-                                        "nodes": [{
-                                            "databaseId": 101,
-                                            "url": "https://github.com/octocat/example/pull/7#discussion_r101",
-                                            "author": { "login": "reviewer-user" },
-                                            "body": "[major] Check error propagation.",
-                                            "createdAt": "2026-11-30T11:00:00Z"
-                                        }],
-                                        "pageInfo": { "hasNextPage": false, "endCursor": null }
-                                    }
-                                }
-                            ],
-                            "pageInfo": { "hasNextPage": false, "endCursor": null }
-                        },
-                        "head": {
-                            "nodes": [{
-                                "commit": {
-                                    "oid": head_sha,
-                                    "statusCheckRollup": {
-                                        "state": "FAILURE",
-                                        "contexts": {
-                                            "nodes": [
-                                                { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/1" },
-                                                { "__typename": "CheckRun", "name": "e2e", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://example.com/2" }
-                                            ],
-                                            "pageInfo": { "hasNextPage": false, "endCursor": null }
-                                        }
-                                    }
-                                }
-                            }]
-                        }
+                        "headRefOid": HEAD_SHA,
+                        "baseRef": { "target": { "oid": BASE_SHA } },
+                        "copilotReview": { "nodes": [{ "author": { "login": "copilot-pull-request-reviewer" }, "state": "COMMENTED", "submittedAt": "2026-11-30T10:00:00Z", "url": "https://github.com/octocat/example/pull/7#pullrequestreview-1", "body": "Older review", "commit": { "oid": HEAD_SHA } }] },
+                        "copilotBotReview": { "nodes": [{ "author": { "login": "copilot-pull-request-reviewer[bot]" }, "state": "COMMENTED", "submittedAt": "2026-11-30T12:00:00Z", "url": "https://github.com/octocat/example/pull/7#pullrequestreview-2", "body": "Newer review", "commit": { "oid": HEAD_SHA } }] },
+                        "viewerComments": sample_comments_fixture(),
+                        "viewerReview": { "nodes": [{ "state": "COMMENTED", "submittedAt": "2026-11-30T11:00:00Z", "url": "https://github.com/octocat/example/pull/7#pullrequestreview-10", "commit": { "oid": HEAD_SHA } }] },
+                        "closingIssuesReferences": { "nodes": [{ "number": 3, "url": "https://github.com/octocat/example/issues/3", "state": "OPEN" }], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                        "reviewThreads": sample_threads_fixture(),
+                        "head": sample_head_fixture()
                     }
                 }
             }
-        });
+        })
+    }
 
-        let auth_payload = json!({
-            "hosts": {
-                "github.com": [
-                    { "active": true, "login": "reviewer-user" }
-                ]
-            }
+    #[tokio::test]
+    async fn initial_page_assembles_bundle_filters_noise_and_picks_latest_copilot_review() {
+        let auth = json!({
+            "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
         });
-        let compare_payload = json!({
-            "ahead_by": 2,
-            "behind_by": 0,
-            "status": "ahead",
-            "merge_base_commit": { "sha": base_sha }
+        let gql = sample_graphql_fixture();
+        let cmp = json!({
+            "aheadBy": 2,
+            "behindBy": 0,
+            "compareStatus": "ahead",
+            "mergeBaseSha": BASE_SHA
         });
 
         let script = format!(
-            r#"if [ "$1" = "auth" ]; then
-  printf '%s\n' '{auth}'
-elif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
-  printf '%s\n' '{gql}'
-else
-  printf '%s\n' '{cmp}'
-fi"#,
-            auth = auth_payload,
-            gql = graphql_payload,
-            cmp = json!({
-                "aheadBy": compare_payload["ahead_by"],
-                "behindBy": compare_payload["behind_by"],
-                "compareStatus": compare_payload["status"],
-                "mergeBaseSha": compare_payload["merge_base_commit"]["sha"]
-            })
+            "if [ \"$1\" = \"auth\" ]; then\n  printf '%s\\n' '{auth}'\nelif [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n  printf '%s\\n' '{gql}'\nelse\n  printf '%s\\n' '{cmp}'\nfi"
         );
 
         let (dir, gh_path) = write_mock_gh(&script);
@@ -247,16 +213,14 @@ fi"#,
 
     #[tokio::test]
     async fn rejects_mismatched_head_sha_and_viewer_identity() {
-        let actual_head = "1111111111111111111111111111111111111111";
         let stale_head = "9999999999999999999999999999999999999999";
-
         let auth = json!({
             "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
         });
         let gql_head_mismatch = json!({
             "data": {
                 "viewer": { "login": "reviewer-user" },
-                "repository": { "pullRequest": { "headRefOid": actual_head } }
+                "repository": { "pullRequest": { "headRefOid": HEAD_SHA } }
             }
         });
         let script = format!(
@@ -269,7 +233,6 @@ fi"#,
         input.expected_head_sha = Some(stale_head.into());
         let err = review_bundle_with_gh(input, &gh_path).await.unwrap_err();
         let _ = fs::remove_dir_all(dir);
-
         assert_eq!(
             err,
             "The PR head changed. Restart the review from its first page."
@@ -278,7 +241,7 @@ fi"#,
         let gql_viewer_mismatch = json!({
             "data": {
                 "viewer": { "login": "different-user" },
-                "repository": { "pullRequest": { "headRefOid": actual_head } }
+                "repository": { "pullRequest": { "headRefOid": HEAD_SHA } }
             }
         });
         let script_viewer = format!(
@@ -289,7 +252,6 @@ fi"#,
             .await
             .unwrap_err();
         let _ = fs::remove_dir_all(dir2);
-
         assert_eq!(
             err2,
             "GitHub API identity differs from the active gh account or could not be verified."

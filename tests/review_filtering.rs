@@ -83,67 +83,60 @@ fn slash_command_filter_distinguishes_commands_from_paths_and_prose() {
 }
 
 #[test]
-fn relevant_comments_filter_noise_and_bound_minimized_bodies() {
-    let cases = [
-        ("User", "viewer", "/deploy-qa service", false),
-        ("User", "viewer", "/rerun_checks --all", false),
-        ("User", "viewer", "/path/to/file", true),
-        ("User", "viewer", "/test-qa\n\nHere is the review.", true),
-        ("User", "developer", "@Dependabot recreate", true),
-        ("User", "developer", "Thanks @viewer!", true),
-        ("User", "developer", "Thanks @viewer-other!", false),
-        ("User", "developer", "Thanks @viewer_other!", false),
+fn relevant_comments_retain_viewer_mentions_quotes_and_dependabot() {
+    let retained = [
+        ("User", "viewer", "/path/to/file"),
+        ("User", "viewer", "/test-qa\n\nHere is the review."),
+        ("User", "developer", "@Dependabot recreate"),
+        ("User", "developer", "Thanks @viewer!"),
         (
             "User",
             "developer",
             "> Quoted passage from a prior verdict\n\nFixed in latest push.",
-            true,
         ),
         (
             "User",
             "developer",
             "Addressed in response to #issuecomment-123456.",
-            true,
         ),
         (
             "User",
             "developer",
             "Follow-up to #pullrequestreview-987654.",
-            true,
         ),
-        (
-            "User",
-            "developer",
-            "Answered inline at #discussion_r42.",
-            true,
-        ),
-        ("User", "developer", "LGTM, deploying now.", false),
+        ("User", "developer", "Answered inline at #discussion_r42."),
+        ("Bot", "dependabot", "Recreating the pull request."),
+        ("Bot", "dependabot[bot]", "Recreating the pull request."),
+    ];
+    for (kind, author, body) in retained {
+        let mut comment = json!({"author": {"__typename": kind, "login": author}, "body": body});
+        assert!(keep_comment(&mut comment, "viewer"), "{body}");
+        assert!(comment["author"].get("__typename").is_none());
+    }
+}
+
+#[test]
+fn relevant_comments_drop_slash_commands_bots_and_truncate_minimized_bodies() {
+    let dropped = [
+        ("User", "viewer", "/deploy-qa service"),
+        ("User", "viewer", "/rerun_checks --all"),
+        ("User", "developer", "Thanks @viewer-other!"),
+        ("User", "developer", "Thanks @viewer_other!"),
+        ("User", "developer", "LGTM, deploying now."),
         (
             "Bot",
             "ci-helper",
             "Response to <a href=\"https://github.com/o/r/pull/1#issuecomment-1\">message</a>",
-            false,
         ),
         (
             "Bot",
             "quality-gate",
             "> Summary quote from automated report",
-            false,
-        ),
-        ("Bot", "dependabot", "Recreating the pull request.", true),
-        (
-            "Bot",
-            "dependabot[bot]",
-            "Recreating the pull request.",
-            true,
         ),
     ];
-    for (kind, author, body, expected) in cases {
+    for (kind, author, body) in dropped {
         let mut comment = json!({"author": {"__typename": kind, "login": author}, "body": body});
-        assert_eq!(keep_comment(&mut comment, "viewer"), expected, "{body}");
-        if expected {
-            assert!(comment["author"].get("__typename").is_none());
-        }
+        assert!(!keep_comment(&mut comment, "viewer"), "{body}");
     }
 
     let mut archived = json!({
