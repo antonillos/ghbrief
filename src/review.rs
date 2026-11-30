@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, io::ErrorKind, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap, ffi::OsStr, io::ErrorKind, path::Path, process::Stdio, time::Duration,
+};
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -11,21 +13,21 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewInput {
-    owner: String,
-    repo: String,
-    number: i32,
+    pub owner: String,
+    pub repo: String,
+    pub number: i32,
     /// GitHub hostname. Defaults to github.com.
-    host: Option<String>,
+    pub host: Option<String>,
     /// Continue the reviewThreads section.
-    threads_cursor: Option<String>,
+    pub threads_cursor: Option<String>,
     /// Continue the checks.contexts section.
-    checks_cursor: Option<String>,
+    pub checks_cursor: Option<String>,
     /// Continue the closingIssuesReferences section.
-    issues_cursor: Option<String>,
+    pub issues_cursor: Option<String>,
     /// Continue viewerComments toward older comments.
-    comments_cursor: Option<String>,
+    pub comments_cursor: Option<String>,
     /// Pin follow-up pages to the headRefOid returned on the first page.
-    expected_head_sha: Option<String>,
+    pub expected_head_sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -41,7 +43,7 @@ struct Account {
 }
 
 impl ReviewInput {
-    fn validate(&self, host: &str) -> Result<(), String> {
+    pub fn validate(&self, host: &str) -> Result<(), String> {
         let valid_segment = |name: &str| {
             !matches!(name, "" | "." | "..")
                 && name.len() <= 100
@@ -94,13 +96,17 @@ impl ReviewInput {
 }
 
 pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
+    review_bundle_with_gh(input, Path::new("gh")).await
+}
+
+pub async fn review_bundle_with_gh(input: ReviewInput, gh_bin: &Path) -> Result<Value, String> {
     let host = input
         .host
         .as_deref()
         .unwrap_or("github.com")
         .to_ascii_lowercase();
     input.validate(&host)?;
-    let login = active_login(&host).await?;
+    let login = active_login(gh_bin, &host).await?;
     let initial_page = input.threads_cursor.is_none()
         && input.checks_cursor.is_none()
         && input.issues_cursor.is_none()
@@ -153,7 +159,7 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
         }
     }
 
-    let response: Value = run_gh(&args, "reading PR review data").await?;
+    let response: Value = run_gh(gh_bin, &args, "reading PR review data").await?;
     if response["errors"]
         .as_array()
         .is_some_and(|errors| !errors.is_empty())
@@ -203,6 +209,7 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
     let base_sha = &base_ref["target"]["oid"];
     if initial_page {
         let comparison = compare(
+            gh_bin,
             &host,
             &input.owner,
             &input.repo,
@@ -236,14 +243,20 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
     Ok(json!({ "host": host, "viewer": login, "pullRequest": pull }))
 }
 
-fn keep_comment(comment: &mut Value, viewer: &str) -> bool {
-    let author = comment["author"]["login"].as_str().unwrap_or_default();
+pub fn keep_comment(comment: &mut Value, viewer: &str) -> bool {
+    let author_obj = &comment["author"];
+    let author = author_obj["login"].as_str().unwrap_or_default();
+    let is_bot = author_obj["__typename"] == "Bot" || author.ends_with("[bot]");
     let body = comment["body"].as_str().unwrap_or_default();
     let trimmed = body.trim();
-    let command = trimmed.split_whitespace().next().unwrap_or_default();
-    if !trimmed.contains('\n')
-        && (command.starts_with("/deploy-") || matches!(command, "/merge" | "/test-qa"))
-    {
+    if is_single_line_slash_command(trimmed) {
+        return false;
+    }
+
+    let is_dependabot = ["dependabot", "dependabot[bot]"]
+        .iter()
+        .any(|bot| author.eq_ignore_ascii_case(bot));
+    if is_bot && !is_dependabot && !author.eq_ignore_ascii_case(viewer) {
         return false;
     }
 
@@ -254,26 +267,44 @@ fn keep_comment(comment: &mut Value, viewer: &str) -> bool {
         || body.contains("#discussion_r")
         || body.lines().any(|line| line.trim_start().starts_with('>'));
     let relevant = author.eq_ignore_ascii_case(viewer)
-        || ["dependabot", "dependabot[bot]"]
-            .iter()
-            .any(|bot| author.eq_ignore_ascii_case(bot))
+        || is_dependabot
         || has_quote_or_comment_link
         || mentions
             .filter_map(|word| word.strip_prefix('@'))
             .any(|login| {
                 login.eq_ignore_ascii_case("dependabot") || login.eq_ignore_ascii_case(viewer)
             });
-    if relevant && comment["isMinimized"] == true {
-        let preview: String = body.chars().take(500).collect();
-        if preview.len() < body.len() {
-            comment["body"] = json!(preview);
-            comment["bodyTruncated"] = json!(true);
+    if relevant {
+        if comment["isMinimized"] == true {
+            let preview: String = body.chars().take(500).collect();
+            if preview.len() < body.len() {
+                comment["body"] = json!(preview);
+                comment["bodyTruncated"] = json!(true);
+            }
+        }
+        if let Some(map) = comment["author"].as_object_mut() {
+            map.remove("__typename");
         }
     }
     relevant
 }
 
-fn compact_checks(checks: &mut Value) {
+pub fn is_single_line_slash_command(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    if trimmed.contains('\n') {
+        return false;
+    }
+    let cmd = rest.split_whitespace().next().unwrap_or_default();
+    !cmd.is_empty()
+        && !cmd.contains('/')
+        && cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn compact_checks(checks: &mut Value) {
     let Some(nodes) = checks
         .get_mut("contexts")
         .and_then(|contexts| contexts.get_mut("nodes"))
@@ -297,68 +328,14 @@ fn compact_checks(checks: &mut Value) {
     checks["contexts"]["summary"] = json!(summary);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relevant_comments_keep_bot_activity_and_bound_minimized_bodies() {
-        let cases = [
-            ("viewer", "/deploy-qa service", false),
-            ("viewer", "/test-qa\n\nHere is the review.", true),
-            ("developer", "@Dependabot recreate", true),
-            ("developer", "Thanks @viewer!", true),
-            ("developer", "Thanks @viewer-other!", false),
-            (
-                "developer",
-                "> Quoted passage from a prior verdict\n\nFixed in latest push.",
-                true,
-            ),
-            (
-                "developer",
-                "Addressed in response to #issuecomment-123456.",
-                true,
-            ),
-            ("developer", "Follow-up to #pullrequestreview-987654.", true),
-            ("developer", "LGTM, deploying now.", false),
-            ("dependabot[bot]", "Recreating the pull request.", true),
-        ];
-        for (author, body, expected) in cases {
-            let mut comment = json!({"author": {"login": author}, "body": body});
-            assert_eq!(keep_comment(&mut comment, "viewer"), expected, "{body}");
-        }
-        let mut archived = json!({"author": {"login": "viewer"},
-            "body": "á".repeat(501), "isMinimized": true});
-        assert!(keep_comment(&mut archived, "viewer"));
-        assert_eq!(archived["body"].as_str().unwrap().chars().count(), 500);
-        assert_eq!(archived["bodyTruncated"], true);
-    }
-
-    #[test]
-    fn compact_checks_keeps_failures_and_pending_checks_visible() {
-        let mut checks = json!({ "contexts": {
-            "nodes": [
-                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"},
-                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"},
-                {"__typename": "StatusContext", "state": "SUCCESS"},
-                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
-                {"__typename": "CheckRun", "status": "QUEUED"}
-            ],
-            "pageInfo": {"hasNextPage": true, "endCursor": "next"}
-        }});
-        compact_checks(&mut checks);
-        assert_eq!(
-            checks["contexts"]["summary"],
-            json!({"SKIPPED": 2, "SUCCESS": 1})
-        );
-        assert_eq!(checks["contexts"]["nodes"].as_array().unwrap().len(), 2);
-        assert_eq!(checks["contexts"]["nodes"][0]["conclusion"], "FAILURE");
-        assert_eq!(checks["contexts"]["nodes"][1]["status"], "QUEUED");
-        assert_eq!(checks["contexts"]["pageInfo"]["endCursor"], "next");
-    }
-}
-
-async fn compare(host: &str, owner: &str, repo: &str, base: &Value, head: &Value) -> Value {
+async fn compare(
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    base: &Value,
+    head: &Value,
+) -> Value {
     let sha = |value: &Value| {
         value
             .as_str()
@@ -377,7 +354,7 @@ async fn compare(host: &str, owner: &str, repo: &str, base: &Value, head: &Value
         "--jq",
         "{aheadBy: .ahead_by, behindBy: .behind_by, compareStatus: .status, mergeBaseSha: .merge_base_commit.sha}",
     ];
-    match run_gh::<Value>(&args, "comparing PR branches").await {
+    match run_gh::<Value>(gh_bin, &args, "comparing PR branches").await {
         Ok(result) => json!({ "status": "available", "baseSha": base, "headSha": head,
             "aheadBy": result["aheadBy"], "behindBy": result["behindBy"],
             "compareStatus": result["compareStatus"],
@@ -388,7 +365,7 @@ async fn compare(host: &str, owner: &str, repo: &str, base: &Value, head: &Value
     }
 }
 
-async fn active_login(host: &str) -> Result<String, String> {
+async fn active_login(gh_bin: &Path, host: &str) -> Result<String, String> {
     let args = [
         "auth",
         "status",
@@ -398,18 +375,27 @@ async fn active_login(host: &str) -> Result<String, String> {
         "--json",
         "hosts",
     ];
-    let mut status: AuthStatus = run_gh(&args, "checking the active account").await?;
-    status.hosts.remove(host).unwrap_or_default().into_iter()
+    let mut status: AuthStatus = run_gh(gh_bin, &args, "checking the active account").await?;
+    status
+        .hosts
+        .remove(host)
+        .unwrap_or_default()
+        .into_iter()
         .find(|account| account.active && account.error.is_none() && !account.login.is_empty())
         .map(|account| account.login)
-        .ok_or_else(|| format!("No usable active gh account for {host}. Check gh auth status --active --hostname {host}."))
+        .ok_or_else(|| {
+            format!(
+                "No usable active gh account for {host}. Check gh auth status --active --hostname {host}."
+            )
+        })
 }
 
 async fn run_gh<T: serde::de::DeserializeOwned>(
-    args: &[impl AsRef<std::ffi::OsStr>],
+    gh_bin: &Path,
+    args: &[impl AsRef<OsStr>],
     operation: &str,
 ) -> Result<T, String> {
-    let mut command = Command::new("gh");
+    let mut command = Command::new(gh_bin);
     command
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")

@@ -13,7 +13,7 @@ On the initial page, `pr_review_bundle` returns:
 - **PR metadata:** number, title, body, URL, state, `isDraft`, `mergeable`, `reviewDecision`, author login, `baseRefName`, `baseRefOid`, `headRefName`, `headRefOid`, and `viewerReactions`.
 - **`branchComparison`:** `aheadBy`, `behindBy`, `compareStatus` (`ahead`, `behind`, `identical`, or `diverged`), and `mergeBaseSha` against the live base branch tip.
 - **Reviews:** the active viewer's latest submitted review (`viewerReview`) and GitHub Copilot's latest review (`copilotReview`, with reviewed commit SHA).
-- **`viewerComments`:** general PR conversation comments authored by or mentioning the active viewer, quoting/linking prior comments or reviews, or involving Dependabot (excluding single-line operational slash commands and bounding minimized comment bodies to 500 characters with `bodyTruncated: true`).
+- **`viewerComments`:** human PR conversation comments authored by or mentioning the active viewer, quoting/linking prior comments or reviews, or involving Dependabot (excluding automated bot chatter other than Dependabot, single-line slash commands, and bounding minimized comment bodies to 500 characters with `bodyTruncated: true`).
 - **`closingIssuesReferences`:** linked closing issues (`number`, `url`, `state`).
 - **`reviewThreads`:** unresolved inline review threads with thread metadata and up to 10 comments (`databaseId`, `url`, `author`, `body`, `createdAt`).
 - **`checks`:** head-commit rollup state with `SKIPPED` and `SUCCESS` contexts aggregated in `contexts.summary`, keeping failed or pending contexts expanded in `contexts.nodes`.

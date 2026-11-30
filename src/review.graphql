@@ -22,7 +22,7 @@ query(
         }
       }
       viewerComments: comments(last: 50, before: $comments) @include(if: $includeComments) {
-        nodes { id url author { login } body isMinimized minimizedReason viewerCanMinimize }
+        nodes { id url author { __typename login } body isMinimized minimizedReason viewerCanMinimize }
         pageInfo { hasPreviousPage startCursor }
       }
       viewerReview: reviews(last: 1, author: $login, states: [APPROVED, CHANGES_REQUESTED, COMMENTED]) @include(if: $initial) {
