@@ -1,0 +1,46 @@
+query(
+  $owner: String!, $repo: String!, $number: Int!, $login: String!,
+  $threads: String, $checks: String, $issues: String
+) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      number title url state isDraft mergeable reviewDecision
+      author { login }
+      viewerReactions: reactionGroups { content viewerHasReacted }
+      baseRefName baseRefOid headRefName headRefOid
+      viewerReview: reviews(last: 1, author: $login, states: [APPROVED, CHANGES_REQUESTED, COMMENTED]) {
+        nodes { state submittedAt url commit { oid } }
+      }
+      closingIssuesReferences(first: 10, after: $issues) {
+        nodes { number url state }
+        pageInfo { hasNextPage endCursor }
+      }
+      reviewThreads(first: 20, after: $threads) {
+        nodes {
+          id path line originalLine isResolved isOutdated
+          comments(first: 1) { nodes { url author { login } } }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+      head: commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              state
+              contexts(first: 15, after: $checks) {
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion detailsUrl }
+                  ... on StatusContext { context state targetUrl }
+                }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
