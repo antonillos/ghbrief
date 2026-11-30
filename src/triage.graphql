@@ -1,0 +1,139 @@
+query(
+  $owner: String!, $repo: String!, $number: Int!,
+  $comments: String, $timeline: String, $subIssues: String,
+  $initial: Boolean!, $includeComments: Boolean!,
+  $includeTimeline: Boolean!, $includeSubIssues: Boolean!
+) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      number
+      ... @include(if: $initial) {
+        id title body url state stateReason createdAt updatedAt lastEditedAt
+        author { __typename login }
+        issueType { name }
+        status { name category { key name state stateReason } }
+        labels(first: 25) { nodes { name } }
+        assignees(first: 10) { nodes { login } }
+        duplicateOf { ...RelatedIssue }
+        parent {
+          ...RelatedIssue
+          parent { ...RelatedIssue }
+        }
+        blockedBy(first: 25) {
+          nodes { ...RelatedIssue }
+          pageInfo { hasNextPage endCursor }
+        }
+        blocking(first: 25) {
+          nodes { ...RelatedIssue }
+          pageInfo { hasNextPage endCursor }
+        }
+        relatesTo(first: 25) {
+          nodes { ...RelatedIssue }
+          pageInfo { hasNextPage endCursor }
+        }
+        closedByPullRequestsReferences(first: 25, includeClosedPrs: true) {
+          nodes {
+            number title state isDraft merged url
+            repository { nameWithOwner }
+          }
+          pageInfo { hasNextPage endCursor }
+        }
+        projectItems(first: 15) {
+          nodes {
+            project {
+              number title url
+              owner {
+                ... on Organization { login }
+                ... on User { login }
+              }
+            }
+            fieldValues(first: 20) {
+              nodes {
+                __typename
+                ... on ProjectV2ItemFieldSingleSelectValue {
+                  name
+                  field { ... on ProjectV2FieldCommon { name } }
+                }
+                ... on ProjectV2ItemFieldIterationValue {
+                  title startDate
+                  field { ... on ProjectV2FieldCommon { name } }
+                }
+                ... on ProjectV2ItemFieldTextValue {
+                  text
+                  field { ... on ProjectV2FieldCommon { name } }
+                }
+                ... on ProjectV2ItemFieldDateValue {
+                  date
+                  field { ... on ProjectV2FieldCommon { name } }
+                }
+                ... on ProjectV2ItemFieldNumberValue {
+                  number
+                  field { ... on ProjectV2FieldCommon { name } }
+                }
+              }
+            }
+          }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+      subIssues(first: 50, after: $subIssues) @include(if: $includeSubIssues) {
+        nodes { ...RelatedIssue }
+        pageInfo { hasNextPage endCursor }
+      }
+      comments(first: 50, after: $comments) @include(if: $includeComments) {
+        nodes {
+          id databaseId url createdAt updatedAt lastEditedAt
+          author { __typename login }
+          body isMinimized minimizedReason viewerCanMinimize
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+      timelineItems(
+        first: 50,
+        after: $timeline,
+        itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT, MARKED_AS_DUPLICATE_EVENT]
+      ) @include(if: $includeTimeline) {
+        nodes {
+          __typename
+          ... on CrossReferencedEvent {
+            createdAt isCrossRepository willCloseTarget
+            source { ...TimelineSubject }
+          }
+          ... on ConnectedEvent {
+            createdAt isCrossRepository
+            subject { ...TimelineSubject }
+          }
+          ... on DisconnectedEvent {
+            createdAt isCrossRepository
+            subject { ...TimelineSubject }
+          }
+          ... on MarkedAsDuplicateEvent {
+            createdAt
+            canonical { ...TimelineSubject }
+          }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+
+fragment RelatedIssue on Issue {
+  number title state stateReason url
+  issueType { name }
+  status { name }
+  repository { nameWithOwner }
+}
+
+fragment TimelineSubject on ReferencedSubject {
+  __typename
+  ... on Issue {
+    number title state stateReason url
+    repository { nameWithOwner }
+  }
+  ... on PullRequest {
+    number title state isDraft merged url
+    repository { nameWithOwner }
+  }
+}

@@ -1,0 +1,31 @@
+query(
+  $owner: String!, $repo: String!, $number: Int!,
+  $hasIds: Boolean!, $ids: [ID!]!
+) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    issueOrPullRequest(number: $number) {
+      __typename
+      ... on Issue {
+        id url
+        reactionGroups { content viewerHasReacted }
+      }
+      ... on PullRequest {
+        id url
+        reactionGroups { content viewerHasReacted }
+      }
+    }
+  }
+  nodes(ids: $ids) @include(if: $hasIds) {
+    __typename
+    ... on IssueComment {
+      id url
+      author { login }
+      isMinimized minimizedReason viewerCanMinimize
+      issue {
+        number
+        repository { nameWithOwner }
+      }
+    }
+  }
+}

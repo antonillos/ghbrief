@@ -1,12 +1,16 @@
 pub mod dispatch;
 pub mod gh;
+pub mod reconcile;
 pub mod review;
+pub mod triage;
 
 use dispatch::{DispatchScanInput, dispatch_scan};
+use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 use serde_json::json;
 use tokio::sync::Semaphore;
+use triage::{IssueTriageInput, issue_triage_bundle};
 
 pub struct Ghbrief {
     requests: Semaphore,
@@ -24,6 +28,15 @@ impl Ghbrief {
             requests: Semaphore::new(max_concurrent_requests),
         }
     }
+
+    fn acquire_or_error(
+        &self,
+        busy_message: &str,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, CallToolResult> {
+        self.requests
+            .try_acquire()
+            .map_err(|_| CallToolResult::structured_error(json!({ "message": busy_message })))
+    }
 }
 
 #[tool_router(server_handler)]
@@ -36,15 +49,11 @@ impl Ghbrief {
         &self,
         Parameters(input): Parameters<ReviewInput>,
     ) -> CallToolResult {
-        let Ok(_permit) = self.requests.try_acquire() else {
-            return CallToolResult::structured_error(json!({
-                "message": "Too many concurrent reviews. Retry shortly."
-            }));
+        let _permit = match self.acquire_or_error("Too many concurrent reviews. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
         };
-        match review_bundle(input).await {
-            Ok(bundle) => CallToolResult::structured(bundle),
-            Err(message) => CallToolResult::structured_error(json!({ "message": message })),
-        }
+        into_tool_result(review_bundle(input).await)
     }
 
     #[tool(
@@ -55,14 +64,51 @@ impl Ghbrief {
         &self,
         Parameters(input): Parameters<DispatchScanInput>,
     ) -> CallToolResult {
-        let Ok(_permit) = self.requests.try_acquire() else {
-            return CallToolResult::structured_error(json!({
-                "message": "Too many concurrent requests. Retry shortly."
-            }));
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
         };
-        match dispatch_scan(input).await {
-            Ok(scan) => CallToolResult::structured(scan),
-            Err(message) => CallToolResult::structured_error(json!({ "message": message })),
-        }
+        into_tool_result(dispatch_scan(input).await)
+    }
+
+    #[tool(
+        description = "Read issue triage context: native status, hierarchy, dependencies, linked PRs, compacted ProjectV2 fields, comments and deduplicated timeline references.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn issue_triage_bundle(
+        &self,
+        Parameters(input): Parameters<IssueTriageInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(issue_triage_bundle(input).await)
+    }
+
+    #[tool(
+        description = "Atomically synchronize review-status reactions (eyes/+1/-1/confused/clear) and minimize or unminimize viewer-owned OUTDATED comments on an issue or PR.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn verdict_reconcile(
+        &self,
+        Parameters(input): Parameters<ReconcileInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(reconcile_verdict(input).await)
+    }
+}
+
+fn into_tool_result(result: Result<serde_json::Value, String>) -> CallToolResult {
+    match result {
+        Ok(value) => CallToolResult::structured(value),
+        Err(message) => CallToolResult::structured_error(json!({ "message": message })),
     }
 }

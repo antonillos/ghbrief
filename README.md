@@ -1,10 +1,10 @@
 # ghbrief
 
-A local Rust MCP server for compact GitHub pull request review context.
+A local Rust MCP server for compact GitHub pull request review, dispatch, issue triage, and verdict reconciliation.
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}` or `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`. Set `host` for GitHub Enterprise. Both tools use the host's active `gh` account and verify it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
+Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, or `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
 
 ## `pr_review_bundle`
 
@@ -36,4 +36,22 @@ Scans open pull requests in ascending creation order (`CREATED_AT`) for queue se
 - Returns `branchComparison` (`aheadBy`, `behindBy`, `compareStatus`, `mergeBaseSha`) concurrently against each PR's live base branch tip.
 - Includes `viewerReview`, `viewerApprovedCurrentHead`, `activeViewerReactions` (reaction names currently set by the active viewer), and `checksState` for `headRefOid`.
 - Paginate with `cursor` set to `pullRequests.pageInfo.endCursor` while `hasNextPage` is `true`, even if all entries on a page were skipped drafts.
+
+## `issue_triage_bundle`
+
+Collects issue specification readiness context in a single GraphQL request:
+
+- **Core metadata & planning state:** `number`, `title`, `body`, `url`, `state`, `stateReason`, `issueType`, native planning `status` (`name` and `category`), `labels`, `assignees`, and `duplicateOf`.
+- **Hierarchy & native dependencies:** `parent` (up to two levels for Epic/Initiative), `subIssues`, `blockedBy`, `blocking`, `relatesTo`, and `closedByPullRequestsReferences` (including closed and merged PRs).
+- **`projectItems`:** linked `ProjectV2` boards with field values compacted into a flat `fields` map (`Status`, iteration `Sprint`, etc.).
+- **`comments`:** issue conversation comments with `id` (`IC_...`), `databaseId`, `isMinimized`, `minimizedReason`, and `viewerCanMinimize` (filtering single-line slash commands and bounding minimized bodies to 500 characters).
+- **`timelineReferences`:** incoming and outgoing `CrossReferencedEvent`, `ConnectedEvent`, `DisconnectedEvent`, and `MarkedAsDuplicateEvent` items deduplicated by `owner/repo#number` with `willCloseTarget`, `events`, and `latestEventAt`.
+- Paginate forward with `comments_cursor`, `timeline_cursor`, or `sub_issues_cursor` while the corresponding `pageInfo.hasNextPage` is `true`.
+
+## `verdict_reconcile`
+
+Idempotently reconciles review-status reactions and superseded verdict comment visibility on an issue or pull request after verifying `viewer == expected_login`:
+
+- **`status_reaction`:** `"eyes"`, `"+1"` (`"thumbs_up"`), `"-1"` (`"thumbs_down"`), `"confused"`, or `"clear"`. Removes any conflicting reaction in the managed status set (`EYES`, `THUMBS_UP`, `THUMBS_DOWN`, `CONFUSED`) via GraphQL `removeReaction`, leaves unrelated reactions (such as `HEART`) untouched, and adds the target reaction if missing.
+- **`minimize_comment_ids` / `unminimize_comment_ids`:** GraphQL comment node IDs (`IC_...`). Verifies each comment belongs to the target `owner/repo#number`, is authored by `viewer`, and has `viewerCanMinimize: true`. Minimizes with classifier `OUTDATED` and only unminimizes comments whose existing `minimizedReason` is `outdated`, preserving any other moderation reason.
 
