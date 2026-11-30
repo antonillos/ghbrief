@@ -22,6 +22,8 @@ pub struct ReviewInput {
     checks_cursor: Option<String>,
     /// Continue the closingIssuesReferences section.
     issues_cursor: Option<String>,
+    /// Continue viewerComments toward older comments.
+    comments_cursor: Option<String>,
     /// Pin follow-up pages to the headRefOid returned on the first page.
     expected_head_sha: Option<String>,
 }
@@ -68,6 +70,7 @@ impl ReviewInput {
             &self.threads_cursor,
             &self.checks_cursor,
             &self.issues_cursor,
+            &self.comments_cursor,
         ];
         if cursors
             .iter()
@@ -98,6 +101,10 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
         .to_ascii_lowercase();
     input.validate(&host)?;
     let login = active_login(&host).await?;
+    let initial_page = input.threads_cursor.is_none()
+        && input.checks_cursor.is_none()
+        && input.issues_cursor.is_none()
+        && input.comments_cursor.is_none();
     let mut args = vec![
         "api".into(),
         "graphql".into(),
@@ -118,6 +125,7 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
         ("threads", input.threads_cursor),
         ("checks", input.checks_cursor),
         ("issues", input.issues_cursor),
+        ("comments", input.comments_cursor),
     ] {
         if let Some(cursor) = cursor {
             args.extend(["-f".into(), format!("{name}={cursor}")]);
@@ -160,7 +168,32 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
     if !commit.is_null() && commit["oid"] != pull["headRefOid"] {
         return Err("GitHub returned checks for a different PR head. Retry the review.".into());
     }
-    pull.insert("checks".into(), commit["statusCheckRollup"].clone());
+    let mut checks = commit["statusCheckRollup"].clone();
+    compact_checks(&mut checks);
+    pull.insert("checks".into(), checks);
+    if let Some(comments) = pull
+        .get_mut("viewerComments")
+        .and_then(|section| section["nodes"].as_array_mut())
+    {
+        comments.retain(|comment| {
+            comment["author"]["login"]
+                .as_str()
+                .is_some_and(|author| author.eq_ignore_ascii_case(&login))
+        });
+    }
+    let base_ref = pull.remove("baseRef").unwrap_or(Value::Null);
+    let base_sha = &base_ref["target"]["oid"];
+    if initial_page {
+        let comparison = compare(
+            &host,
+            &input.owner,
+            &input.repo,
+            base_sha,
+            &pull["headRefOid"],
+        )
+        .await;
+        pull.insert("branchComparison".into(), comparison);
+    }
     if let Some(threads) = pull
         .get_mut("reviewThreads")
         .and_then(|section| section["nodes"].as_array_mut())
@@ -171,6 +204,87 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
     pull.insert("viewerReview".into(), review["nodes"][0].clone());
 
     Ok(json!({ "host": host, "viewer": login, "pullRequest": pull }))
+}
+
+fn compact_checks(checks: &mut Value) {
+    let Some(nodes) = checks
+        .get_mut("contexts")
+        .and_then(|contexts| contexts.get_mut("nodes"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut summary = BTreeMap::<String, usize>::new();
+    nodes.retain(|node| {
+        let outcome = match node["__typename"].as_str() {
+            Some("CheckRun") if node["status"] == "COMPLETED" => node["conclusion"].as_str(),
+            Some("StatusContext") => node["state"].as_str(),
+            _ => None,
+        };
+        if let Some(outcome @ ("SKIPPED" | "SUCCESS")) = outcome {
+            *summary.entry(outcome.to_owned()).or_default() += 1;
+            return false;
+        }
+        true
+    });
+    checks["contexts"]["summary"] = json!(summary);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_checks_keeps_failures_and_pending_checks_visible() {
+        let mut checks = json!({ "contexts": {
+            "nodes": [
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"},
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"},
+                {"__typename": "StatusContext", "state": "SUCCESS"},
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"__typename": "CheckRun", "status": "QUEUED"}
+            ],
+            "pageInfo": {"hasNextPage": true, "endCursor": "next"}
+        }});
+        compact_checks(&mut checks);
+        assert_eq!(
+            checks["contexts"]["summary"],
+            json!({"SKIPPED": 2, "SUCCESS": 1})
+        );
+        assert_eq!(checks["contexts"]["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(checks["contexts"]["nodes"][0]["conclusion"], "FAILURE");
+        assert_eq!(checks["contexts"]["nodes"][1]["status"], "QUEUED");
+        assert_eq!(checks["contexts"]["pageInfo"]["endCursor"], "next");
+    }
+}
+
+async fn compare(host: &str, owner: &str, repo: &str, base: &Value, head: &Value) -> Value {
+    let sha = |value: &Value| {
+        value
+            .as_str()
+            .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+    };
+    let (Some(base), Some(head)) = (sha(base), sha(head)) else {
+        return json!({ "status": "unavailable" });
+    };
+    let endpoint = format!("repos/{owner}/{repo}/compare/{base}...{head}?page=1&per_page=1");
+    let args = [
+        "api",
+        "--hostname",
+        host,
+        &endpoint,
+        "--jq",
+        "{aheadBy: .ahead_by, behindBy: .behind_by, mergeBaseSha: .merge_base_commit.sha}",
+    ];
+    match run_gh::<Value>(&args, "comparing PR branches").await {
+        Ok(result) => json!({ "status": "available", "baseSha": base, "headSha": head,
+            "aheadBy": result["aheadBy"], "behindBy": result["behindBy"],
+            "mergeBaseSha": result["mergeBaseSha"] }),
+        Err(message) => {
+            json!({ "status": "unavailable", "baseSha": base, "headSha": head, "message": message })
+        }
+    }
 }
 
 async fn active_login(host: &str) -> Result<String, String> {
