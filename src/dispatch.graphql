@@ -1,0 +1,28 @@
+query(
+  $owner: String!, $repo: String!, $login: String!, $cursor: String
+) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    pullRequests(first: 25, after: $cursor, states: [OPEN], orderBy: { field: CREATED_AT, direction: ASC }) {
+      nodes {
+        number title url createdAt isDraft mergeable reviewDecision
+        author { __typename login }
+        baseRefName baseRefOid headRefName headRefOid
+        baseRef { target { oid } }
+        viewerReactions: reactionGroups { content viewerHasReacted }
+        viewerReview: reviews(last: 1, author: $login, states: [APPROVED, CHANGES_REQUESTED, COMMENTED]) {
+          nodes { state submittedAt url commit { oid } }
+        }
+        head: commits(last: 1) {
+          nodes {
+            commit {
+              oid
+              statusCheckRollup { state }
+            }
+          }
+        }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}

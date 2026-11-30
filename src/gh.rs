@@ -1,0 +1,212 @@
+use std::{
+    collections::BTreeMap, ffi::OsStr, io::ErrorKind, path::Path, process::Stdio, time::Duration,
+};
+
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::{process::Command, time::timeout};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Deserialize)]
+struct AuthStatus {
+    hosts: BTreeMap<String, Vec<Account>>,
+}
+
+#[derive(Deserialize)]
+struct Account {
+    active: bool,
+    login: String,
+    error: Option<String>,
+}
+
+pub fn normalize_host(host: Option<&str>) -> String {
+    host.unwrap_or("github.com").to_ascii_lowercase()
+}
+
+pub fn validate_repo_target(owner: &str, repo: &str, host: &str) -> Result<(), String> {
+    if !is_valid_repo_segment(owner) || !is_valid_repo_segment(repo) {
+        return Err("Supply a valid GitHub owner and repository.".into());
+    }
+    if !is_valid_hostname(host) {
+        return Err("Supply a valid GitHub hostname.".into());
+    }
+    Ok(())
+}
+
+pub fn validate_optional_cursor(cursor: Option<&str>) -> Result<(), String> {
+    if cursor.is_some_and(|c| c.is_empty() || c.len() > 1024) {
+        return Err("Supply a cursor returned by the corresponding section.".into());
+    }
+    Ok(())
+}
+
+pub fn is_valid_repo_segment(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub fn is_valid_hostname(host: &str) -> bool {
+    host.len() <= 253 && host.contains('.') && host.split('.').all(is_valid_host_label)
+}
+
+fn is_valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub fn is_valid_full_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn normalize_actor_login(author: &mut Value) {
+    let is_bot = author["__typename"] == "Bot";
+    if let Some(map) = author.as_object_mut() {
+        map.remove("__typename");
+        if is_bot
+            && let Some(login) = map.get("login").and_then(Value::as_str)
+            && !login.ends_with("[bot]")
+        {
+            map.insert("login".into(), json!(format!("{login}[bot]")));
+        }
+    }
+}
+
+pub async fn compare_commits(
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    base: &Value,
+    head: &Value,
+) -> Value {
+    let (Some(base), Some(head)) = (
+        base.as_str().filter(|s| is_valid_full_sha(s)),
+        head.as_str().filter(|s| is_valid_full_sha(s)),
+    ) else {
+        return json!({ "status": "unavailable" });
+    };
+    let endpoint = format!("repos/{owner}/{repo}/compare/{base}...{head}?page=1&per_page=1");
+    let args = [
+        "api",
+        "--hostname",
+        host,
+        &endpoint,
+        "--jq",
+        "{aheadBy: .ahead_by, behindBy: .behind_by, compareStatus: .status, mergeBaseSha: .merge_base_commit.sha}",
+    ];
+    match run_gh::<Value>(gh_bin, &args, "comparing PR branches").await {
+        Ok(result) => json!({
+            "status": "available",
+            "baseSha": base,
+            "headSha": head,
+            "aheadBy": result["aheadBy"],
+            "behindBy": result["behindBy"],
+            "compareStatus": result["compareStatus"],
+            "mergeBaseSha": result["mergeBaseSha"],
+        }),
+        Err(message) => json!({
+            "status": "unavailable",
+            "baseSha": base,
+            "headSha": head,
+            "message": message,
+        }),
+    }
+}
+
+pub async fn active_login(gh_bin: &Path, host: &str) -> Result<String, String> {
+    let args = [
+        "auth",
+        "status",
+        "--active",
+        "--hostname",
+        host,
+        "--json",
+        "hosts",
+    ];
+    let mut status: AuthStatus = run_gh(gh_bin, &args, "checking the active account").await?;
+    status
+        .hosts
+        .remove(host)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|account| account.active && account.error.is_none() && !account.login.is_empty())
+        .map(|account| account.login)
+        .ok_or_else(|| {
+            format!(
+                "No usable active gh account for {host}. Check gh auth status --active --hostname {host}."
+            )
+        })
+}
+
+pub fn verify_graphql_viewer<'a>(
+    response: &'a Value,
+    expected_login: &str,
+    context: &str,
+) -> Result<&'a Value, String> {
+    if response["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        return Err(format!(
+            "GitHub returned GraphQL errors while {context}. Check repository permissions and any continuation cursor."
+        ));
+    }
+    let data = &response["data"];
+    if !data["viewer"]["login"]
+        .as_str()
+        .is_some_and(|user| user.eq_ignore_ascii_case(expected_login))
+    {
+        return Err(
+            "GitHub API identity differs from the active gh account or could not be verified."
+                .into(),
+        );
+    }
+    Ok(data)
+}
+
+pub async fn run_gh<T: DeserializeOwned>(
+    gh_bin: &Path,
+    args: &[impl AsRef<OsStr>],
+    operation: &str,
+) -> Result<T, String> {
+    let mut command = Command::new(gh_bin);
+    command
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(COMMAND_TIMEOUT, command.output())
+        .await
+        .map_err(|_| format!("GitHub CLI timed out while {operation}."))?
+        .map_err(|error| map_spawn_error(&error, operation))?;
+    if !output.status.success() {
+        return Err(format!(
+            "GitHub CLI failed while {operation} ({}). Check authentication, repository access and rate limits.",
+            output.status
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| format!("GitHub CLI returned invalid JSON while {operation}."))
+}
+
+fn map_spawn_error(error: &std::io::Error, operation: &str) -> String {
+    if error.kind() == ErrorKind::NotFound {
+        "Install GitHub CLI (gh) and make it available on PATH.".into()
+    } else {
+        format!(
+            "Could not start GitHub CLI while {operation}: {}.",
+            error.kind()
+        )
+    }
+}

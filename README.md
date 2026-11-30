@@ -4,9 +4,9 @@ A local Rust MCP server for compact GitHub pull request review context.
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`. Set `host` for GitHub Enterprise. The tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`.
+Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}` or `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`. Set `host` for GitHub Enterprise. Both tools use the host's active `gh` account and verify it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
 
-## Included sections
+## `pr_review_bundle`
 
 On the initial page, `pr_review_bundle` returns:
 
@@ -18,7 +18,7 @@ On the initial page, `pr_review_bundle` returns:
 - **`reviewThreads`:** unresolved inline review threads with thread metadata and up to 10 comments (`databaseId`, `url`, `author`, `body`, `createdAt`).
 - **`checks`:** head-commit rollup state with `SKIPPED` and `SUCCESS` contexts aggregated in `contexts.summary`, keeping failed or pending contexts expanded in `contexts.nodes`.
 
-## Pagination
+### Pagination (`pr_review_bundle`)
 
 Each paginated connection exposes `pageInfo`:
 
@@ -26,4 +26,14 @@ Each paginated connection exposes `pageInfo`:
 - Backward section (`viewerComments`): while `hasPreviousPage` is `true`, pass `startCursor` as `comments_cursor` to read older conversation comments.
 
 Always pass the original `headRefOid` as `expected_head_sha` with any continuation cursor. Continuation requests fetch only the requested section(s) plus `headRefOid` verification.
+
+## `pr_dispatch_scan`
+
+Scans open pull requests in ascending creation order (`CREATED_AT`) for queue selection and scheduled review dispatch:
+
+- Excludes draft PRs by default (`include_drafts: true` includes them) and reports `summary` counts (`bump`, `code`, `draftSkipped`).
+- Classifies `dependabot[bot]` PRs as `kind: "bump"` and all other authors as `kind: "code"`.
+- Returns `branchComparison` (`aheadBy`, `behindBy`, `compareStatus`, `mergeBaseSha`) concurrently against each PR's live base branch tip.
+- Includes `viewerReview`, `viewerApprovedCurrentHead`, `activeViewerReactions` (reaction names currently set by the active viewer), and `checksState` for `headRefOid`.
+- Paginate with `cursor` set to `pullRequests.pageInfo.endCursor` while `hasNextPage` is `true`, even if all entries on a page were skipped drafts.
 

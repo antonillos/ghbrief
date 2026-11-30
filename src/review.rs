@@ -1,14 +1,15 @@
-use std::{
-    collections::BTreeMap, ffi::OsStr, io::ErrorKind, path::Path, process::Stdio, time::Duration,
-};
+use std::{collections::BTreeMap, path::Path};
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::{process::Command, time::timeout};
+
+use crate::gh::{
+    active_login, compare_commits, is_valid_full_sha, normalize_actor_login, normalize_host,
+    run_gh, validate_optional_cursor, validate_repo_target, verify_graphql_viewer,
+};
 
 const QUERY: &str = include_str!("review.graphql");
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 const MINIMIZED_BODY_LIMIT: usize = 500;
 
 #[derive(Deserialize, JsonSchema)]
@@ -31,18 +32,6 @@ pub struct ReviewInput {
     pub expected_head_sha: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct AuthStatus {
-    hosts: BTreeMap<String, Vec<Account>>,
-}
-
-#[derive(Deserialize)]
-struct Account {
-    active: bool,
-    login: String,
-    error: Option<String>,
-}
-
 impl ReviewInput {
     pub fn is_initial_page(&self) -> bool {
         self.threads_cursor.is_none()
@@ -52,31 +41,27 @@ impl ReviewInput {
     }
 
     pub fn validate(&self, host: &str) -> Result<(), String> {
-        if !is_valid_repo_segment(&self.owner)
-            || !is_valid_repo_segment(&self.repo)
-            || self.number <= 0
-        {
+        if self.number <= 0 {
             return Err("Supply a GitHub owner, repository and positive PR number.".into());
         }
-        if !is_valid_hostname(host) {
-            return Err("Supply a valid GitHub hostname.".into());
-        }
+        validate_repo_target(&self.owner, &self.repo, host).map_err(|err| {
+            if err == "Supply a valid GitHub owner and repository." {
+                "Supply a GitHub owner, repository and positive PR number.".into()
+            } else {
+                err
+            }
+        })?;
         self.validate_cursors()
     }
 
     fn validate_cursors(&self) -> Result<(), String> {
-        let cursors = [
+        for cursor in [
             &self.threads_cursor,
             &self.checks_cursor,
             &self.issues_cursor,
             &self.comments_cursor,
-        ];
-        if cursors
-            .iter()
-            .filter_map(|cursor| cursor.as_deref())
-            .any(|cursor| cursor.is_empty() || cursor.len() > 1024)
-        {
-            return Err("Supply a cursor returned by the corresponding section.".into());
+        ] {
+            validate_optional_cursor(cursor.as_deref())?;
         }
         if !self.is_initial_page() && self.expected_head_sha.is_none() {
             return Err("Supply expected_head_sha with a continuation cursor.".into());
@@ -92,42 +77,12 @@ impl ReviewInput {
     }
 }
 
-fn is_valid_repo_segment(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && name.len() <= 100
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-}
-
-fn is_valid_hostname(host: &str) -> bool {
-    host.len() <= 253 && host.contains('.') && host.split('.').all(is_valid_host_label)
-}
-
-fn is_valid_host_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn is_valid_full_sha(sha: &str) -> bool {
-    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
     review_bundle_with_gh(input, Path::new("gh")).await
 }
 
 pub async fn review_bundle_with_gh(input: ReviewInput, gh_bin: &Path) -> Result<Value, String> {
-    let host = input
-        .host
-        .as_deref()
-        .unwrap_or("github.com")
-        .to_ascii_lowercase();
+    let host = normalize_host(input.host.as_deref());
     input.validate(&host)?;
     let login = active_login(gh_bin, &host).await?;
     let initial_page = input.is_initial_page();
@@ -139,7 +94,7 @@ pub async fn review_bundle_with_gh(input: ReviewInput, gh_bin: &Path) -> Result<
     project_pr_sections(&mut pull, &login, initial_page)?;
 
     if initial_page {
-        let comparison = compare(
+        let comparison = compare_commits(
             gh_bin,
             &host,
             &input.owner,
@@ -202,24 +157,7 @@ fn extract_verified_pr(
     expected_login: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<Map<String, Value>, String> {
-    if response["errors"]
-        .as_array()
-        .is_some_and(|errors| !errors.is_empty())
-    {
-        return Err(
-            "GitHub returned GraphQL errors while reading the PR. Check repository permissions and any continuation cursor.".into(),
-        );
-    }
-    let data = &response["data"];
-    if !data["viewer"]["login"]
-        .as_str()
-        .is_some_and(|user| user.eq_ignore_ascii_case(expected_login))
-    {
-        return Err(
-            "GitHub API identity differs from the active gh account or could not be verified."
-                .into(),
-        );
-    }
+    let data = verify_graphql_viewer(response, expected_login, "reading the PR")?;
     let pull = data["repository"]["pullRequest"]
         .as_object()
         .cloned()
@@ -239,6 +177,9 @@ fn project_pr_sections(
     viewer: &str,
     initial_page: bool,
 ) -> Result<(), String> {
+    if let Some(author) = pull.get_mut("author") {
+        normalize_actor_login(author);
+    }
     if let Some(head_commit) = pull.remove("head") {
         let commit = &head_commit["nodes"][0]["commit"];
         if !commit.is_null() && commit["oid"] != pull["headRefOid"] {
@@ -330,9 +271,7 @@ fn sanitize_retained_comment(comment: &mut Value) {
             comment["bodyTruncated"] = json!(true);
         }
     }
-    if let Some(map) = comment["author"].as_object_mut() {
-        map.remove("__typename");
-    }
+    normalize_actor_login(&mut comment["author"]);
 }
 
 pub fn is_single_line_slash_command(trimmed: &str) -> bool {
@@ -374,110 +313,5 @@ fn completed_check_outcome(node: &Value) -> Option<&str> {
         Some("CheckRun") if node["status"] == "COMPLETED" => node["conclusion"].as_str(),
         Some("StatusContext") => node["state"].as_str(),
         _ => None,
-    }
-}
-
-async fn compare(
-    gh_bin: &Path,
-    host: &str,
-    owner: &str,
-    repo: &str,
-    base: &Value,
-    head: &Value,
-) -> Value {
-    let (Some(base), Some(head)) = (
-        base.as_str().filter(|s| is_valid_full_sha(s)),
-        head.as_str().filter(|s| is_valid_full_sha(s)),
-    ) else {
-        return json!({ "status": "unavailable" });
-    };
-    let endpoint = format!("repos/{owner}/{repo}/compare/{base}...{head}?page=1&per_page=1");
-    let args = [
-        "api",
-        "--hostname",
-        host,
-        &endpoint,
-        "--jq",
-        "{aheadBy: .ahead_by, behindBy: .behind_by, compareStatus: .status, mergeBaseSha: .merge_base_commit.sha}",
-    ];
-    match run_gh::<Value>(gh_bin, &args, "comparing PR branches").await {
-        Ok(result) => json!({
-            "status": "available",
-            "baseSha": base,
-            "headSha": head,
-            "aheadBy": result["aheadBy"],
-            "behindBy": result["behindBy"],
-            "compareStatus": result["compareStatus"],
-            "mergeBaseSha": result["mergeBaseSha"],
-        }),
-        Err(message) => json!({
-            "status": "unavailable",
-            "baseSha": base,
-            "headSha": head,
-            "message": message,
-        }),
-    }
-}
-
-async fn active_login(gh_bin: &Path, host: &str) -> Result<String, String> {
-    let args = [
-        "auth",
-        "status",
-        "--active",
-        "--hostname",
-        host,
-        "--json",
-        "hosts",
-    ];
-    let mut status: AuthStatus = run_gh(gh_bin, &args, "checking the active account").await?;
-    status
-        .hosts
-        .remove(host)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|account| account.active && account.error.is_none() && !account.login.is_empty())
-        .map(|account| account.login)
-        .ok_or_else(|| {
-            format!(
-                "No usable active gh account for {host}. Check gh auth status --active --hostname {host}."
-            )
-        })
-}
-
-async fn run_gh<T: serde::de::DeserializeOwned>(
-    gh_bin: &Path,
-    args: &[impl AsRef<OsStr>],
-    operation: &str,
-) -> Result<T, String> {
-    let mut command = Command::new(gh_bin);
-    command
-        .args(args)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let output = timeout(COMMAND_TIMEOUT, command.output())
-        .await
-        .map_err(|_| format!("GitHub CLI timed out while {operation}."))?
-        .map_err(|error| map_spawn_error(&error, operation))?;
-    if !output.status.success() {
-        return Err(format!(
-            "GitHub CLI failed while {operation} ({}). Check authentication, repository access and rate limits.",
-            output.status
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| format!("GitHub CLI returned invalid JSON while {operation}."))
-}
-
-fn map_spawn_error(error: &std::io::Error, operation: &str) -> String {
-    if error.kind() == ErrorKind::NotFound {
-        "Install GitHub CLI (gh) and make it available on PATH.".into()
-    } else {
-        format!(
-            "Could not start GitHub CLI while {operation}: {}.",
-            error.kind()
-        )
     }
 }

@@ -10,7 +10,7 @@ query(
       headRefOid
       ... @include(if: $initial) {
         number title body url state isDraft mergeable reviewDecision
-        author { login }
+        author { __typename login }
         viewerReactions: reactionGroups { content viewerHasReacted }
         baseRefName baseRefOid headRefName
         baseRef { target { oid } }
