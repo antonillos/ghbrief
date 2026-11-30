@@ -121,6 +121,27 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
         "-f".into(),
         format!("login={login}"),
     ];
+    for (name, include) in [
+        ("initial", initial_page),
+        (
+            "includeThreads",
+            initial_page || input.threads_cursor.is_some(),
+        ),
+        (
+            "includeChecks",
+            initial_page || input.checks_cursor.is_some(),
+        ),
+        (
+            "includeIssues",
+            initial_page || input.issues_cursor.is_some(),
+        ),
+        (
+            "includeComments",
+            initial_page || input.comments_cursor.is_some(),
+        ),
+    ] {
+        args.extend(["-F".into(), format!("{name}={include}")]);
+    }
     for (name, cursor) in [
         ("threads", input.threads_cursor),
         ("checks", input.checks_cursor),
@@ -163,23 +184,20 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
     {
         return Err("The PR head changed. Restart the review from its first page.".into());
     }
-    let head_commit = pull.remove("head").unwrap_or(Value::Null);
-    let commit = &head_commit["nodes"][0]["commit"];
-    if !commit.is_null() && commit["oid"] != pull["headRefOid"] {
-        return Err("GitHub returned checks for a different PR head. Retry the review.".into());
+    if let Some(head_commit) = pull.remove("head") {
+        let commit = &head_commit["nodes"][0]["commit"];
+        if !commit.is_null() && commit["oid"] != pull["headRefOid"] {
+            return Err("GitHub returned checks for a different PR head. Retry the review.".into());
+        }
+        let mut checks = commit["statusCheckRollup"].clone();
+        compact_checks(&mut checks);
+        pull.insert("checks".into(), checks);
     }
-    let mut checks = commit["statusCheckRollup"].clone();
-    compact_checks(&mut checks);
-    pull.insert("checks".into(), checks);
     if let Some(comments) = pull
         .get_mut("viewerComments")
         .and_then(|section| section["nodes"].as_array_mut())
     {
-        comments.retain(|comment| {
-            comment["author"]["login"]
-                .as_str()
-                .is_some_and(|author| author.eq_ignore_ascii_case(&login))
-        });
+        comments.retain_mut(|comment| keep_comment(comment, &login));
     }
     let base_ref = pull.remove("baseRef").unwrap_or(Value::Null);
     let base_sha = &base_ref["target"]["oid"];
@@ -200,10 +218,53 @@ pub async fn review_bundle(input: ReviewInput) -> Result<Value, String> {
     {
         threads.retain(|thread| thread["isResolved"] == false);
     }
-    let review = pull.remove("viewerReview").unwrap_or(Value::Null);
-    pull.insert("viewerReview".into(), review["nodes"][0].clone());
+    if let Some(review) = pull.remove("viewerReview") {
+        pull.insert("viewerReview".into(), review["nodes"][0].clone());
+    }
+    if initial_page {
+        let copilot = pull.remove("copilotReview").unwrap_or(Value::Null);
+        let bot = pull.remove("copilotBotReview").unwrap_or(Value::Null);
+        let latest = [&copilot["nodes"][0], &bot["nodes"][0]]
+            .into_iter()
+            .filter(|review| !review.is_null())
+            .max_by_key(|review| review["submittedAt"].as_str())
+            .cloned()
+            .unwrap_or(Value::Null);
+        pull.insert("copilotReview".into(), latest);
+    }
 
     Ok(json!({ "host": host, "viewer": login, "pullRequest": pull }))
+}
+
+fn keep_comment(comment: &mut Value, viewer: &str) -> bool {
+    let author = comment["author"]["login"].as_str().unwrap_or_default();
+    let body = comment["body"].as_str().unwrap_or_default();
+    let trimmed = body.trim();
+    let command = trimmed.split_whitespace().next().unwrap_or_default();
+    if !trimmed.contains('\n')
+        && (command.starts_with("/deploy-") || matches!(command, "/merge" | "/test-qa"))
+    {
+        return false;
+    }
+
+    let mentions = body.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '@' | '-'));
+    let relevant = author.eq_ignore_ascii_case(viewer)
+        || ["dependabot", "dependabot[bot]"]
+            .iter()
+            .any(|bot| author.eq_ignore_ascii_case(bot))
+        || mentions
+            .filter_map(|word| word.strip_prefix('@'))
+            .any(|login| {
+                login.eq_ignore_ascii_case("dependabot") || login.eq_ignore_ascii_case(viewer)
+            });
+    if relevant && comment["isMinimized"] == true {
+        let preview: String = body.chars().take(500).collect();
+        if preview.len() < body.len() {
+            comment["body"] = json!(preview);
+            comment["bodyTruncated"] = json!(true);
+        }
+    }
+    relevant
 }
 
 fn compact_checks(checks: &mut Value) {
@@ -233,6 +294,27 @@ fn compact_checks(checks: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relevant_comments_keep_bot_activity_and_bound_minimized_bodies() {
+        let cases = [
+            ("viewer", "/deploy-qa service", false),
+            ("viewer", "/test-qa\n\nHere is the review.", true),
+            ("developer", "@Dependabot recreate", true),
+            ("developer", "Thanks @viewer!", true),
+            ("developer", "Thanks @viewer-other!", false),
+            ("dependabot[bot]", "Recreating the pull request.", true),
+        ];
+        for (author, body, expected) in cases {
+            let mut comment = json!({"author": {"login": author}, "body": body});
+            assert_eq!(keep_comment(&mut comment, "viewer"), expected, "{body}");
+        }
+        let mut archived = json!({"author": {"login": "viewer"},
+            "body": "á".repeat(501), "isMinimized": true});
+        assert!(keep_comment(&mut archived, "viewer"));
+        assert_eq!(archived["body"].as_str().unwrap().chars().count(), 500);
+        assert_eq!(archived["bodyTruncated"], true);
+    }
 
     #[test]
     fn compact_checks_keeps_failures_and_pending_checks_visible() {
@@ -275,11 +357,12 @@ async fn compare(host: &str, owner: &str, repo: &str, base: &Value, head: &Value
         host,
         &endpoint,
         "--jq",
-        "{aheadBy: .ahead_by, behindBy: .behind_by, mergeBaseSha: .merge_base_commit.sha}",
+        "{aheadBy: .ahead_by, behindBy: .behind_by, compareStatus: .status, mergeBaseSha: .merge_base_commit.sha}",
     ];
     match run_gh::<Value>(&args, "comparing PR branches").await {
         Ok(result) => json!({ "status": "available", "baseSha": base, "headSha": head,
             "aheadBy": result["aheadBy"], "behindBy": result["behindBy"],
+            "compareStatus": result["compareStatus"],
             "mergeBaseSha": result["mergeBaseSha"] }),
         Err(message) => {
             json!({ "status": "unavailable", "baseSha": base, "headSha": head, "message": message })
