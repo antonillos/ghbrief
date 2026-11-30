@@ -247,11 +247,17 @@ fn keep_comment(comment: &mut Value, viewer: &str) -> bool {
         return false;
     }
 
-    let mentions = body.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '@' | '-'));
+    let mentions =
+        body.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '@' | '-' | '_'));
+    let has_quote_or_comment_link = body.contains("#issuecomment-")
+        || body.contains("#pullrequestreview-")
+        || body.contains("#discussion_r")
+        || body.lines().any(|line| line.trim_start().starts_with('>'));
     let relevant = author.eq_ignore_ascii_case(viewer)
         || ["dependabot", "dependabot[bot]"]
             .iter()
             .any(|bot| author.eq_ignore_ascii_case(bot))
+        || has_quote_or_comment_link
         || mentions
             .filter_map(|word| word.strip_prefix('@'))
             .any(|login| {
@@ -303,6 +309,18 @@ mod tests {
             ("developer", "@Dependabot recreate", true),
             ("developer", "Thanks @viewer!", true),
             ("developer", "Thanks @viewer-other!", false),
+            (
+                "developer",
+                "> Quoted passage from a prior verdict\n\nFixed in latest push.",
+                true,
+            ),
+            (
+                "developer",
+                "Addressed in response to #issuecomment-123456.",
+                true,
+            ),
+            ("developer", "Follow-up to #pullrequestreview-987654.", true),
+            ("developer", "LGTM, deploying now.", false),
             ("dependabot[bot]", "Recreating the pull request.", true),
         ];
         for (author, body, expected) in cases {
