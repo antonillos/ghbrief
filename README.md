@@ -42,7 +42,7 @@ Scans open pull requests in ascending creation order (`CREATED_AT`) for queue se
 Scans open issues in descending creation order with a stable per-issue fingerprint for scheduled triage dedup — the dispatcher decides which issues changed without reading any title, body or comment into the chat:
 
 - **`fingerprint`:** FNV-1a 64-bit hex (`016x`) over `JSON.stringify` of the canonical object `{title, body, issueEditRevision: null, comments: [{id, updatedAt, body}]}` — comments from accounts other than the reviewer (`reviewer_login`, default: the active gh account; bots included), ordered by numeric comment ID. The exact same value the reference JavaScript algorithm produces, computed inside the binary.
-- Each node returns `number`, `createdAt`, `commentCount`, `commentsHaveNextPage`, `commentsCursor` (when an issue's comments exceed one page of 100), and the `fingerprint`; titles, bodies and comments are consumed in-binary and never returned.
+- Each node returns `number`, `createdAt`, `issueType` (name or null), `labels` (up to 10 names, with `labelsHaveMore` when more exist), `commentCount`, `commentsHaveNextPage`, `commentsCursor` (when an issue's comments exceed one page of 100), and the `fingerprint`. The metadata supports skip classification (for example deployment or release tickets) without reading bodies; titles, bodies, labels beyond 10 and comments are consumed in-binary and never returned.
 - `changedFingerprint` semantics unchanged: same fingerprint after completed publication means skip; different fingerprint means dispatch.
 - Paginate with `cursor` set to `issues.pageInfo.endCursor` while `hasNextPage` is `true`.
 

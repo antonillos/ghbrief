@@ -99,6 +99,19 @@ fn scan_args(input: &IssueDispatchScanInput, host: &str) -> Vec<String> {
 fn shape_issue(node: Value, reviewer: &str) -> Value {
     let mut issue = node.clone();
     let (title, body) = (issue["title"].clone(), issue["body"].clone());
+    let issue_type = issue["issueType"]["name"].clone();
+    let labels: Vec<String> = issue["labels"]["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|label| label["name"].as_str().map(str::to_owned))
+        .collect();
+    // The query requests at most 10 labels, but the response contract in the
+    // README ("up to 10 names") must hold regardless of the server payload.
+    let mut labels = labels;
+    labels.truncate(10);
+    let label_total = issue["labels"]["totalCount"].as_i64().unwrap_or_default();
     let comments = issue["comments"].as_object().cloned().unwrap_or_default();
     let nodes: Vec<Value> = comments["nodes"].as_array().cloned().unwrap_or_default();
 
@@ -118,6 +131,12 @@ fn shape_issue(node: Value, reviewer: &str) -> Value {
 
     let fingerprint = fingerprint(&title, &body, &selected);
     if let Some(map) = issue.as_object_mut() {
+        map.insert("issueType".into(), issue_type);
+        map.insert("labels".into(), json!(labels));
+        map.insert(
+            "labelsHaveMore".into(),
+            json!(label_total > labels.len() as i64),
+        );
         map.insert("commentCount".into(), json!(comments["totalCount"]));
         map.insert(
             "commentsHaveNextPage".into(),

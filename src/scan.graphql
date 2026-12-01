@@ -7,6 +7,11 @@ query($owner: String!, $repo: String!, $cursor: String) {
         title
         body
         createdAt
+        issueType { name }
+        labels(first: 10) {
+          totalCount
+          nodes { name }
+        }
         comments(first: 100) {
           totalCount
           pageInfo { hasNextPage endCursor }

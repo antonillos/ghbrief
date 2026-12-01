@@ -206,6 +206,94 @@ mod unix_scan_tests {
         );
     }
 
+    #[tokio::test]
+    async fn shapes_skip_classification_metadata_without_fingerprint_change() {
+        let script = mock_script(&graphql_payload());
+        let (dir, gh_path) = write_mock_gh(&script);
+        let baseline = issue_dispatch_scan_with_gh(base_input(), &gh_path)
+            .await
+            .expect("baseline scan succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        let mut node: Value = serde_json::from_str(&graphql_payload()).unwrap();
+        let first = &mut node["data"]["repository"]["issues"]["nodes"][0];
+        first["issueType"] = json!({ "name": "Bug" });
+        first["labels"] = json!({
+            "totalCount": 12,
+            "nodes": [
+                { "name": "deployment" }, { "name": "environment/pro" }, { "name": "a" },
+                { "name": "b" }, { "name": "c" }, { "name": "d" }, { "name": "e" },
+                { "name": "f" }, { "name": "g" }, { "name": "h" }, { "name": "i" },
+                { "name": "j" }
+            ]
+        });
+        let with_metadata = mock_script(&node.to_string());
+        let (meta_dir, meta_gh) = write_mock_gh(&with_metadata);
+        let result = issue_dispatch_scan_with_gh(base_input(), &meta_gh)
+            .await
+            .expect("scan succeeds");
+        let _ = fs::remove_dir_all(meta_dir);
+
+        let shaped = &result["issues"]["nodes"][0];
+        assert_eq!(shaped["issueType"], json!("Bug"));
+        assert_eq!(
+            shaped["labels"],
+            json!([
+                "deployment",
+                "environment/pro",
+                "a",
+                "b",
+                "c",
+                "d",
+                "e",
+                "f",
+                "g",
+                "h"
+            ])
+        );
+        assert_eq!(shaped["labelsHaveMore"], true);
+        assert!(shaped.get("comments").is_none());
+        assert_eq!(
+            shaped["fingerprint"],
+            baseline["issues"]["nodes"][0]["fingerprint"]
+        );
+
+        let second = &mut node["data"]["repository"]["issues"]["nodes"][1];
+        second["issueType"] = Value::Null;
+        second["labels"] = json!({ "totalCount": 0, "nodes": [] });
+        let sparse_script = mock_script(&node.to_string());
+        let (sparse_dir, sparse_gh) = write_mock_gh(&sparse_script);
+        let sparse = issue_dispatch_scan_with_gh(base_input(), &sparse_gh)
+            .await
+            .expect("sparse scan succeeds");
+        let _ = fs::remove_dir_all(sparse_dir);
+
+        let shaped = &sparse["issues"]["nodes"][1];
+        assert_eq!(shaped["issueType"], Value::Null);
+        assert_eq!(shaped["labels"], json!([]));
+        assert_eq!(shaped["labelsHaveMore"], false);
+        assert_eq!(
+            shaped["fingerprint"],
+            baseline["issues"]["nodes"][1]["fingerprint"]
+        );
+    }
+
+    #[tokio::test]
+    async fn shapes_scan_without_metadata_when_absent() {
+        let script = mock_script(&graphql_payload());
+        let (dir, gh_path) = write_mock_gh(&script);
+        let result = issue_dispatch_scan_with_gh(base_input(), &gh_path)
+            .await
+            .expect("scan succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        for node in result["issues"]["nodes"].as_array().unwrap() {
+            assert_eq!(node["issueType"], Value::Null);
+            assert_eq!(node["labels"], json!([]));
+            assert_eq!(node["labelsHaveMore"], false);
+        }
+    }
+
     #[test]
     fn validate_rejects_bad_repo() {
         let mut bad = base_input();
