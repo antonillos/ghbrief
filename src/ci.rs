@@ -12,11 +12,13 @@ use crate::gh::{
 const QUERY: &str = include_str!("ci.graphql");
 
 /// Character budget per extracted block so replies stay compact on long logs.
-const BLOCK_LIMIT: usize = 4000;
+const BLOCK_LIMIT: usize = 12000;
 /// Log lines kept around each matched error signature.
 const ERROR_CONTEXT_LINES: usize = 2;
 /// Maximum error matches reported per failing job.
 const ERROR_MATCH_LIMIT: usize = 10;
+/// Maximum exception message blocks reported per failing job.
+const EXCEPTION_BLOCK_LIMIT: usize = 6;
 /// Maximum attempts kept per failing job name, most recent first.
 const MAX_ATTEMPTS: u32 = 10;
 /// Attempt count used when the caller omits `attempts`.
@@ -270,6 +272,10 @@ async fn collect_job_logs(
     logs
 }
 
+/// Download each failing job's log via the REST endpoint when it succeeds
+/// directly; when the failing check is an aggregate without its own log,
+/// resolve the real underlying run from the check's details URL and the
+/// workflow run's jobs, then extract the same evidence.
 async fn job_log_entry(
     gh_bin: &Path,
     host: &str,
@@ -280,18 +286,62 @@ async fn job_log_entry(
     patterns: &Option<Vec<String>>,
 ) -> Value {
     let args = log_args(host, owner, repo, job_id);
-    let (availability, evidence) =
-        match run_gh_text(gh_bin, &args, "downloading the failing job log").await {
-            Ok(text) => ("available", extract_log_evidence(&text, patterns)),
-            Err(message) => ("unavailable", json!({ "error": message })),
-        };
-    json!({
+    let direct = run_gh_text(gh_bin, &args, "downloading the failing job log").await;
+    let (availability, evidence, resolved_run) = match direct {
+        Ok(text) => ("available", extract_log_evidence(&text, patterns), None),
+        Err(message) => match fallback_run_log(gh_bin, host, owner, repo, job).await {
+            Some((run_id, text)) => (
+                "available",
+                extract_log_evidence(&text, patterns),
+                Some(run_id),
+            ),
+            None => ("unavailable", json!({ "error": message }), None),
+        },
+    };
+    let mut entry = json!({
         "jobId": job_id,
         "jobName": job["name"],
         "runAttempt": job["runAttempt"],
         "logAvailability": availability,
         "evidence": evidence,
-    })
+    });
+    if let Some(run_id) = resolved_run {
+        entry["resolvedFromDetailsUrl"] = json!(run_id);
+    }
+    entry
+}
+
+/// When the failing check is an aggregate without its own log, its details
+/// URL names the underlying workflow run; fetch that run's jobs and download
+/// the first failing job's log instead.
+async fn fallback_run_log(
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    job: &Value,
+) -> Option<(i64, String)> {
+    let details = job["detailsUrl"].as_str()?;
+    let run_id = details.rsplit('/').next()?.parse::<i64>().ok()?;
+    let args = [
+        "api".to_owned(),
+        "--hostname".to_owned(),
+        host.to_owned(),
+        format!("repos/{owner}/{repo}/actions/runs/{run_id}/jobs?per_page=100"),
+    ];
+    let listing: Value = run_gh(gh_bin, &args, "listing the underlying run jobs")
+        .await
+        .ok()?;
+    let failing = listing["jobs"].as_array()?.iter().find(|candidate| {
+        let conclusion = candidate["conclusion"].as_str().unwrap_or_default();
+        FAILING_CONCLUSIONS.contains(&conclusion.to_ascii_uppercase().as_str())
+    })?;
+    let fallback_id = failing["id"].as_i64()?;
+    let args = log_args(host, owner, repo, fallback_id);
+    let text = run_gh_text(gh_bin, &args, "downloading the underlying job log")
+        .await
+        .ok()?;
+    Some((run_id, text))
 }
 
 fn log_args(host: &str, owner: &str, repo: &str, job_id: i64) -> Vec<String> {
@@ -310,6 +360,7 @@ fn extract_log_evidence(text: &str, patterns: &Option<Vec<String>>) -> Value {
         "summary": test_summary(&lines),
         "failureBlock": delimited_failure_block(&lines),
         "errorMatches": error_matches(&lines, active_patterns(patterns)),
+        "exceptions": exception_blocks(&lines),
     })
 }
 
@@ -354,11 +405,15 @@ fn delimited_failure_block(lines: &[&str]) -> Value {
         .position(|line| log_body(line) == "<<<")
         .map(|offset| start + 1 + offset)
         .unwrap_or(lines.len().min(start + 20));
+    let clipped: Vec<String> = lines[start..=end.min(lines.len() - 1)]
+        .iter()
+        .map(|line| log_body(line).to_owned())
+        .collect();
     json!({
         "startLine": start + 1,
         "endLine": end,
         "marker": marker,
-        "text": clipped_block(&lines[start..=end.min(lines.len() - 1)]),
+        "text": clipped_block(&clipped),
     })
 }
 
@@ -375,7 +430,7 @@ fn block_marker(line: &str) -> Option<String> {
         .then(|| body.trim_start_matches(">>>").trim().to_owned())
 }
 
-fn clipped_block(lines: &[&str]) -> String {
+fn clipped_block(lines: &[String]) -> String {
     let mut text = lines.join("\n");
     if text.len() > BLOCK_LIMIT {
         text.truncate(BLOCK_LIMIT);
@@ -419,3 +474,112 @@ fn context_around(lines: &[&str], index: usize) -> Vec<String> {
         .map(|line| log_body(line).to_owned())
         .collect()
 }
+
+/// Capture the most recent exception blocks with their stacks: a line naming
+/// an exception type (optionally preceded by `Caused by:` chains) opens a
+/// block that runs until stack frames stop. These carry the full message —
+/// such as a truncated topic or consumer-group name — that single-line
+/// signature matches cut off.
+fn exception_blocks(lines: &[&str]) -> Value {
+    let headers = exception_headers(lines);
+    if headers.is_empty() {
+        return json!([]);
+    }
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for &start in headers.iter().rev() {
+        if blocks.last().is_some_and(|(first, _)| *first <= start) {
+            continue;
+        }
+        // Cap an older block before the newer one already collected so a
+        // marker-bearing line shared with the newer block is not duplicated.
+        let end = match blocks.last() {
+            Some(&(first, _)) => exception_end(lines, start).min(first.saturating_sub(1)),
+            None => exception_end(lines, start),
+        };
+        blocks.push((start, end));
+        if blocks.len() >= EXCEPTION_BLOCK_LIMIT {
+            break;
+        }
+    }
+    blocks.reverse();
+    let rendered: Vec<Value> = blocks
+        .into_iter()
+        .map(|(start, end)| {
+            let text: Vec<String> = lines[start..=end]
+                .iter()
+                .map(|line| log_body(line).to_owned())
+                .collect();
+            json!({
+                "startLine": start + 1,
+                "endLine": end + 1,
+                "text": clipped_block(&text),
+            })
+        })
+        .collect();
+    json!(rendered)
+}
+
+fn exception_headers(lines: &[&str]) -> Vec<usize> {
+    (0..lines.len())
+        .filter(|&index| is_exception_header(log_body(lines[index])))
+        .collect()
+}
+
+fn is_exception_header(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.starts_with("Caused by:") {
+        return true;
+    }
+    // A real exception header names a class-qualified type — `foo.BarException:
+    // message` — with no spaces before the colon. Loose "Error" mentions in
+    // logs (retry lines, flag dumps) never qualify.
+    let Some((type_part, _)) = trimmed.split_once(": ") else {
+        return false;
+    };
+    if type_part.contains(' ') {
+        return false;
+    }
+    type_part.contains('.')
+        && EXCEPTION_MARKERS
+            .iter()
+            .any(|marker| type_part.ends_with(marker))
+}
+
+/// A block ends at the last contiguous stack frame (`at ...`), `Caused by`
+/// link or suppressed marker greedily reachable from the header.
+fn exception_end(lines: &[&str], header: usize) -> usize {
+    let mut end = header;
+    for (offset, line) in lines[header..].iter().enumerate() {
+        let body = log_body(line);
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.starts_with("\tat ")
+            || trimmed.starts_with("at ")
+            || trimmed.starts_with("Caused by:")
+            || trimmed.starts_with("... ")
+            || trimmed.starts_with('\t')
+            || exception_marker_tail(trimmed)
+        {
+            end = header + offset;
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+fn exception_marker_tail(trimmed: &str) -> bool {
+    EXCEPTION_MARKERS
+        .iter()
+        .any(|marker| trimmed.contains(marker))
+}
+
+const EXCEPTION_MARKERS: &[&str] = &[
+    "Exception",
+    "PolyglotException",
+    "Error",
+    "FAILED",
+    "AssertionFailedError",
+];

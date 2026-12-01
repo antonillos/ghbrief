@@ -114,6 +114,17 @@ mod unix_ci_tests {
         .join("\n")
     }
 
+    fn exception_log() -> String {
+        [
+            "\u{feff}2026-11-30T20:28:40.0000001Z org.example.RetryExhaustedException: giving up after 3 attempts on consumer lag of icifqaproc-iop-global-station-lag-consumer-group-v2",
+            "2026-11-30T20:28:40.0000002Z \tat org.example.Dispatcher.run(Dispatcher.java:88)",
+            "2026-11-30T20:28:40.0000003Z java.base/java.net.SocketTimeoutException: Read timed out",
+            "2026-11-30T20:28:40.0000004Z \tat java.base/sun.nio.ch.NioSocketImpl.timedRead(NioSocketImpl.java:288)",
+            "2026-11-30T20:28:42.1923185Z features:    35 | skipped:   11 | efficiency: 0.98",
+        ]
+        .join("\n")
+    }
+
     fn mock_script(gql: &str, log: &str) -> String {
         format!(
             "if [ \"$1\" = \"auth\" ]; then\n  printf '%s\\n' '{auth}'\nelif [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n  printf '%s\\n' '{gql}'\nelif [ \"$1\" = \"api\" ]; then\n  printf '%s\\n' '{log}'\nelse\n  exit 9\nfi",
@@ -123,6 +134,121 @@ mod unix_ci_tests {
             gql = gql.replace('\'', "'\\''"),
             log = log.replace('\'', "'\\''"),
         )
+    }
+
+    fn aggregate_payload() -> Value {
+        json!({
+            "data": {
+                "viewer": { "login": "reviewer-user" },
+                "repository": {
+                    "pullRequest": {
+                        "number": 7,
+                        "url": "https://github.com/octocat/example/pull/7",
+                        "headRefName": "feat/ci",
+                        "headRefOid": "a".repeat(40),
+                        "commit": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": "a".repeat(40),
+                                    "checkSuites": {
+                                        "totalCount": 1,
+                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                        "nodes": [{
+                                            "conclusion": "FAILURE",
+                                            "workflowRun": null,
+                                            "checkRuns": {
+                                                "totalCount": 1,
+                                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                                "nodes": [{
+                                                    "databaseId": 5000,
+                                                    "name": "code-QA-e2e-karate-local",
+                                                    "title": "code-QA-e2e-karate-local",
+                                                    "status": "COMPLETED",
+                                                    "conclusion": "FAILURE",
+                                                    "startedAt": "2026-12-01T16:29:04Z",
+                                                    "completedAt": "2026-12-01T16:46:42Z",
+                                                    "detailsUrl": "https://github.com/octocat/example/actions/runs/900"
+                                                }]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn resolves_aggregate_failures_via_details_url_fallback() {
+        // An aggregate check (suite without a workflow run) carries the
+        // underlying run id in its details URL: job log 404s, then the run
+        // listing resolves the real failing job whose log downloads.
+        let aggregate = aggregate_payload().to_string();
+        let auth = r#"{"hosts":{"github.com":[{"active":true,"login":"reviewer-user"}]}}"#;
+        let run_jobs = json!({
+            "jobs": [
+                { "id": 9100, "name": "Preconditions", "conclusion": "success" },
+                { "id": 9200, "name": "E2E Karate / Local", "conclusion": "failure" }
+            ]
+        })
+        .to_string();
+        let script = format!(
+            "if [ \"$1\" = \"auth\" ]; then\n  printf '%s\\n' '{auth}'\nelif [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n  printf '%s\\n' '{gql}'\nelif printf '%s' \"$*\" | grep -q 'runs/900/jobs'; then\n  printf '%s\\n' '{jobs}'\nelif printf '%s' \"$*\" | grep -q 'jobs/5000/logs'; then\n  exit 4\nelse\n  printf '%s\\n' '{log}'\nfi",
+            auth = auth,
+            gql = aggregate.replace('\'', "'\\''"),
+            jobs = run_jobs.replace('\'', "'\\''"),
+            log = job_log().replace('\'', "'\\''"),
+        );
+        let (dir, gh_path) = write_mock_gh(&script);
+        let result = ci_failures_with_gh(base_input(), &gh_path)
+            .await
+            .expect("ci failures succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        let entry = &result["jobLogs"][0];
+        assert_eq!(entry["logAvailability"], "available");
+        assert_eq!(entry["resolvedFromDetailsUrl"], 900);
+        let evidence = &entry["evidence"];
+        assert!(evidence["summary"]["text"].as_array().is_some());
+        assert!(evidence["failureBlock"]["text"].as_str().is_some());
+        assert!(!evidence["errorMatches"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn captures_full_exception_blocks_with_stacks() {
+        let script = mock_script(&graphql_reply(), &exception_log());
+        let (dir, gh_path) = write_mock_gh(&script);
+        let result = ci_failures_with_gh(base_input(), &gh_path)
+            .await
+            .expect("ci failures succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        let exceptions = result["jobLogs"][0]["evidence"]["exceptions"]
+            .as_array()
+            .expect("exceptions array");
+        assert_eq!(exceptions.len(), 2);
+        let first = exceptions[0]["text"].as_str().unwrap();
+        assert!(first.starts_with("org.example.RetryExhaustedException: giving up"));
+        assert!(first.contains("icifqaproc-iop-global-station-lag-consumer-group-v2"));
+        assert!(first.ends_with("Dispatcher.run(Dispatcher.java:88)"));
+        let second = &exceptions[1];
+        assert_eq!(second["startLine"], 3);
+        assert!(second["text"].as_str().unwrap().contains("Read timed out"));
+    }
+
+    #[tokio::test]
+    async fn emits_no_exception_blocks_without_matching_headers() {
+        let script = mock_script(&graphql_reply(), &job_log());
+        let (dir, gh_path) = write_mock_gh(&script);
+        let result = ci_failures_with_gh(base_input(), &gh_path)
+            .await
+            .expect("ci failures succeeds");
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(result["jobLogs"][0]["evidence"]["exceptions"], json!([]));
     }
 
     #[tokio::test]

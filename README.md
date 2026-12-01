@@ -70,7 +70,8 @@ Replaces the check-run hunting and full tail dumps of failed CI jobs with one ca
 
 - **`failingJobs`:** grouped check runs, newest attempts first (`attempts`, default 3), with `conclusion`, `status`, `completedAt`, `workflowRunId`, `runAttempt`, and `suiteConclusion`.
 - **`summary`:** the last `features:`/`scenarios:` pair of the log (Karate, Surefire and similar runners), trimmed of Actions timestamps.
-- **`failureBlock`:** the last delimited block such as `>>> failed features:` ... `<<<` (or any `>>> ...` marker), clamped to a 4 KB budget.
+- **`failureBlock`:** the last delimited block such as `>>> failed features:` ... `<<<` (or any `>>> ...` marker), clamped to a 12 KB budget.
+- **`exceptions`:** up to 6 recent exception blocks — a class-qualified `foo.BarException: message` header (or `Caused by:` chain) through its stack frames — carrying the full untruncated message, such as a complete topic or consumer-group name that single-line signature matches would cut off.
 - **`errorMatches`:** up to 10 matches of substring filters against timestamp-less log lines, each with line number, matched pattern and 2 lines of context on either side. `error_patterns` replaces the default set (`Cannot decode`, `Expected field name not found`, `BUILD FAILURE`, `Failing scenarios`, `>>> failed features`, `<<< FAILURE`, `AssertionFailedError`, `[ERROR]`, `Process completed with exit code`).
 - **`logAvailability`:** `"available"` or `"unavailable"` per job; aggregated checks without their own log report `unavailable` with the error reason.
 - **`hasMoreSuites`:** when head-commit check suites exceed one page of 50.

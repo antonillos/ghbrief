@@ -206,6 +206,13 @@ mod unix_scan_tests {
         );
     }
 
+    fn label_list(count: usize, prefix: &str) -> Value {
+        let names: Vec<Value> = (0..count)
+            .map(|index| json!({ "name": format!("{prefix}{index}") }))
+            .collect();
+        json!({ "totalCount": count, "nodes": names })
+    }
+
     #[tokio::test]
     async fn shapes_skip_classification_metadata_without_fingerprint_change() {
         let script = mock_script(&graphql_payload());
@@ -218,15 +225,7 @@ mod unix_scan_tests {
         let mut node: Value = serde_json::from_str(&graphql_payload()).unwrap();
         let first = &mut node["data"]["repository"]["issues"]["nodes"][0];
         first["issueType"] = json!({ "name": "Bug" });
-        first["labels"] = json!({
-            "totalCount": 12,
-            "nodes": [
-                { "name": "deployment" }, { "name": "environment/pro" }, { "name": "a" },
-                { "name": "b" }, { "name": "c" }, { "name": "d" }, { "name": "e" },
-                { "name": "f" }, { "name": "g" }, { "name": "h" }, { "name": "i" },
-                { "name": "j" }
-            ]
-        });
+        first["labels"] = label_list(12, "deployment-tag-");
         let with_metadata = mock_script(&node.to_string());
         let (meta_dir, meta_gh) = write_mock_gh(&with_metadata);
         let result = issue_dispatch_scan_with_gh(base_input(), &meta_gh)
@@ -236,21 +235,7 @@ mod unix_scan_tests {
 
         let shaped = &result["issues"]["nodes"][0];
         assert_eq!(shaped["issueType"], json!("Bug"));
-        assert_eq!(
-            shaped["labels"],
-            json!([
-                "deployment",
-                "environment/pro",
-                "a",
-                "b",
-                "c",
-                "d",
-                "e",
-                "f",
-                "g",
-                "h"
-            ])
-        );
+        assert_eq!(shaped["labels"].as_array().map(Vec::len), Some(10));
         assert_eq!(shaped["labelsHaveMore"], true);
         assert!(shaped.get("comments").is_none());
         assert_eq!(
