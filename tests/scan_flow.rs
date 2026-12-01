@@ -279,6 +279,47 @@ mod unix_scan_tests {
         }
     }
 
+    #[tokio::test]
+    async fn fingerprints_comments_from_later_pages() {
+        let baseline = scan_paged_issue("original comment", false).await.unwrap();
+        let changed = scan_paged_issue("edited comment", false).await.unwrap();
+        let first = &baseline["issues"]["nodes"][0];
+        let second = &changed["issues"]["nodes"][0];
+        assert_eq!(first["commentsHaveNextPage"], true);
+        assert_eq!(first["commentCount"], second["commentCount"]);
+        assert_ne!(first["fingerprint"], second["fingerprint"]);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_comment_page_that_repeats_its_cursor() {
+        let error = scan_paged_issue("same comment", true).await.unwrap_err();
+        assert_eq!(error, "GitHub did not advance issue comment pagination.");
+    }
+
+    async fn scan_paged_issue(body: &str, repeats_cursor: bool) -> Result<Value, String> {
+        let mut initial: Value = serde_json::from_str(&graphql_payload()).unwrap();
+        let issue = &mut initial["data"]["repository"]["issues"]["nodes"][0];
+        issue["comments"]["pageInfo"] = json!({ "hasNextPage": true, "endCursor": "MORE" });
+        issue["comments"]["totalCount"] = json!(101);
+        let next = json!({
+            "data": {
+                "viewer": { "login": "reviewer-user" },
+                "repository": { "issue": { "comments": {
+                    "pageInfo": { "hasNextPage": repeats_cursor, "endCursor": "MORE" },
+                    "nodes": [{ "databaseId": 101, "body": body }]
+                } } }
+            }
+        });
+        let script = format!(
+            "case \"$*\" in\n  *number=7*cursor=MORE*) printf '%s\\n' '{next}'; exit 0 ;;\nesac\n{}",
+            mock_script(&initial.to_string())
+        );
+        let (dir, gh_path) = write_mock_gh(&script);
+        let output = issue_dispatch_scan_with_gh(base_input(), &gh_path).await;
+        let _ = fs::remove_dir_all(dir);
+        output
+    }
+
     #[test]
     fn validate_rejects_bad_repo() {
         let mut bad = base_input();

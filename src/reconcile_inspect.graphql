@@ -21,7 +21,7 @@ query(
     ... on IssueComment {
       id url
       author { login }
-      isMinimized minimizedReason viewerCanMinimize
+      isMinimized minimizedReason viewerCanMinimize viewerCanUnminimize
       issue {
         number
         repository { nameWithOwner }

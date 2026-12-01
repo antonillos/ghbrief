@@ -241,26 +241,51 @@ async fn sync_reactions(
         ReactionTarget::Clear => None,
     };
     let active_managed = current_managed_reactions(reaction_groups);
-    let mut removed = Vec::new();
-    for existing in &active_managed {
-        if Some(existing.as_str()) != desired {
-            mutate_reaction(gh_bin, host, REMOVE_REACTION_MUTATION, subject_id, existing).await?;
-            removed.push(existing.clone());
-        }
-    }
-    let mut added = Value::Null;
+    let mut changes = Vec::new();
+    let mut added = None;
     if let Some(wanted) = desired
         && !active_managed.iter().any(|item| item == wanted)
     {
-        mutate_reaction(gh_bin, host, ADD_REACTION_MUTATION, subject_id, wanted).await?;
-        added = json!(wanted);
+        let outcome = mutate_reaction(gh_bin, host, subject_id, wanted, true).await;
+        added = (outcome["status"] == "applied").then_some(wanted);
+        changes.push(outcome);
+    }
+    let can_remove = changes.iter().all(|change| change["status"] == "applied");
+    let mut removed = Vec::new();
+    for conflicting in active_managed
+        .iter()
+        .filter(|name| Some(name.as_str()) != desired)
+    {
+        let outcome = if can_remove {
+            mutate_reaction(gh_bin, host, subject_id, conflicting, false).await
+        } else {
+            json!({ "action": "remove", "reaction": conflicting, "status": "skipped",
+                "reason": "The requested reaction could not be added." })
+        };
+        if outcome["status"] == "applied" {
+            removed.push(conflicting);
+        }
+        changes.push(outcome);
     }
     Ok(json!({
-        "status": "synced",
+        "status": reaction_sync_status(&changes),
         "desired": desired,
         "added": added,
         "removed": removed,
+        "changes": changes,
     }))
+}
+
+fn reaction_sync_status(changes: &[Value]) -> &'static str {
+    let count = changes
+        .iter()
+        .filter(|change| change["status"] == "applied")
+        .count();
+    match count {
+        count if count == changes.len() => "synced",
+        0 => "failed",
+        _ => "partial",
+    }
 }
 
 fn current_managed_reactions(reaction_groups: &Value) -> Vec<String> {
@@ -278,10 +303,15 @@ fn current_managed_reactions(reaction_groups: &Value) -> Vec<String> {
 async fn mutate_reaction(
     gh_bin: &Path,
     host: &str,
-    mutation: &str,
     subject_id: &str,
     content: &str,
-) -> Result<(), String> {
+    add: bool,
+) -> Value {
+    let (mutation, payload, action) = if add {
+        (ADD_REACTION_MUTATION, "addReaction", "add")
+    } else {
+        (REMOVE_REACTION_MUTATION, "removeReaction", "remove")
+    };
     let args = [
         "api",
         "graphql",
@@ -294,14 +324,17 @@ async fn mutate_reaction(
         "-f",
         &format!("content={content}"),
     ];
-    let response: Value = run_gh(gh_bin, &args, "updating reaction").await?;
-    if response["errors"]
-        .as_array()
-        .is_some_and(|errors| !errors.is_empty())
-    {
-        return Err(format!("GitHub rejected reaction update for {content}."));
-    }
-    Ok(())
+    let reason = match run_gh::<Value>(gh_bin, &args, "updating reaction").await {
+        Ok(response)
+            if response["data"][payload]["reaction"]["content"] == content
+                && response["errors"].as_array().is_none_or(Vec::is_empty) =>
+        {
+            return json!({ "action": action, "reaction": content, "status": "applied" });
+        }
+        Ok(_) => "GitHub did not confirm the requested reaction update.".into(),
+        Err(reason) => reason,
+    };
+    json!({ "action": action, "reaction": content, "status": "failed", "reason": reason })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -392,14 +425,25 @@ fn verify_comment_eligibility(
     {
         return Err("not_authored_by_viewer");
     }
-    if comment["viewerCanMinimize"] != true {
-        return Err("viewer_cannot_minimize");
+    verify_visibility_change(comment, minimize)
+}
+
+fn verify_visibility_change(comment: &Value, minimize: bool) -> Result<(), &'static str> {
+    if comment["isMinimized"].as_bool() == Some(minimize) {
+        return Ok(());
+    }
+    if minimize {
+        return (comment["viewerCanMinimize"] == true)
+            .then_some(())
+            .ok_or("viewer_cannot_minimize");
     }
     let reason = comment["minimizedReason"].as_str().unwrap_or_default();
-    if !minimize && comment["isMinimized"] == true && !reason.eq_ignore_ascii_case("outdated") {
+    if !reason.eq_ignore_ascii_case("outdated") {
         return Err("non_outdated_moderation_reason");
     }
-    Ok(())
+    (comment["viewerCanUnminimize"] == true)
+        .then_some(())
+        .ok_or("viewer_cannot_unminimize")
 }
 
 async fn execute_comment_visibility_mutation(

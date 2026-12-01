@@ -11,7 +11,7 @@ use crate::gh::{
 
 const QUERY: &str = include_str!("ci.graphql");
 
-/// Character budget per extracted block so replies stay compact on long logs.
+/// Byte budget per extracted block so replies stay compact on long logs.
 const BLOCK_LIMIT: usize = 12000;
 /// Log lines kept around each matched error signature.
 const ERROR_CONTEXT_LINES: usize = 2;
@@ -132,17 +132,29 @@ async fn assemble_reply(
     pull: &Value,
     commit: &Value,
 ) -> Result<Value, String> {
-    let jobs = flatten_check_runs(commit["checkSuites"]["nodes"].as_array());
+    let suites = commit["checkSuites"]["nodes"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let more_suites = commit["checkSuites"]["pageInfo"]["hasNextPage"] == true;
+    let more_runs = suites
+        .iter()
+        .any(|suite| suite["checkRuns"]["pageInfo"]["hasNextPage"] == true);
+    let jobs = flatten_check_runs(suites);
     let failing = select_failing_attempts(&jobs, input.attempts.unwrap_or(DEFAULT_ATTEMPTS));
     let mut reply = json!({
         "host": host,
         "viewer": login,
         "pullRequest": pr_head(pull, commit, input.number),
         "failingJobs": failing,
-        "hasMoreSuites": commit["checkSuites"]["pageInfo"]["hasNextPage"],
+        "hasMoreSuites": more_suites,
+        "hasMoreCheckRuns": more_runs,
     });
     if failing.is_empty() {
-        reply["message"] = json!("No failed jobs found on the head commit check suites.");
+        reply["message"] = json!(if more_suites || more_runs {
+            "No failed jobs found in the returned checks. Some checks were not inspected."
+        } else {
+            "No failed jobs found on the head commit check suites."
+        });
         return Ok(reply);
     }
     reply["jobLogs"] = json!(
@@ -171,9 +183,9 @@ fn pr_head(pull: &Value, commit: &Value, number: i64) -> Value {
 /// Flatten every check run of every check suite, attaching the workflow run
 /// id shared by the suite so REST calls can target one job directly. Suites
 /// without a workflow run keep no id and cannot produce job log evidence.
-fn flatten_check_runs(suites: Option<&Vec<Value>>) -> Vec<Value> {
+fn flatten_check_runs(suites: &[Value]) -> Vec<Value> {
     let mut jobs = Vec::new();
-    for suite in suites.unwrap_or(&Vec::new()) {
+    for suite in suites {
         append_suite_jobs(&mut jobs, suite);
     }
     jobs
@@ -181,13 +193,13 @@ fn flatten_check_runs(suites: Option<&Vec<Value>>) -> Vec<Value> {
 
 fn append_suite_jobs(jobs: &mut Vec<Value>, suite: &Value) {
     let run = &suite["workflowRun"];
-    for check in suite["checkRuns"]["nodes"]
-        .as_array()
-        .unwrap_or(&Vec::new())
-    {
+    for check in suite["checkRuns"]["nodes"].as_array().into_iter().flatten() {
         let mut job = check.clone();
         if let Some(map) = job.as_object_mut() {
-            map.insert("suiteConclusion".into(), json!(suite["conclusion"]));
+            map.insert("suiteConclusion".into(), suite["conclusion"].clone());
+            map.insert("checkSuiteId".into(), suite["id"].clone());
+            map.insert("appId".into(), suite["app"]["id"].clone());
+            map.insert("workflowId".into(), run["workflow"]["id"].clone());
             if let Some(run_id) = run["databaseId"].as_i64() {
                 map.insert("workflowRunId".into(), json!(run_id));
                 map.insert("runAttempt".into(), json!(run["runAttempt"]));
@@ -197,10 +209,10 @@ fn append_suite_jobs(jobs: &mut Vec<Value>, suite: &Value) {
     }
 }
 
-/// Group checks by job name, keep the newest `attempts` of each, and return
-/// every attempt whose job's latest attempt ended in a failing conclusion.
+/// Group checks by source and job name. Keep the newest `attempts` for jobs
+/// whose latest attempt ended in a failing conclusion.
 fn select_failing_attempts(jobs: &[Value], attempts: u32) -> Vec<Value> {
-    let grouped = group_by_name(jobs);
+    let grouped = group_jobs(jobs);
     let mut failing = Vec::new();
     for attempts_of_name in grouped.into_values() {
         if latest_is_failing(&attempts_of_name) {
@@ -210,11 +222,18 @@ fn select_failing_attempts(jobs: &[Value], attempts: u32) -> Vec<Value> {
     failing
 }
 
-fn group_by_name(jobs: &[Value]) -> BTreeMap<String, Vec<Value>> {
-    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+fn group_jobs(jobs: &[Value]) -> BTreeMap<(&str, &str, &str), Vec<Value>> {
+    let mut grouped = BTreeMap::<_, Vec<Value>>::new();
     for job in jobs {
-        let name = job["name"].as_str().unwrap_or_default().to_owned();
-        grouped.entry(name).or_default().push(job.clone());
+        let source = ["workflowId", "checkSuiteId", "appId"]
+            .into_iter()
+            .find_map(|key| job[key].as_str().map(|value| (key, value)))
+            .unwrap_or_default();
+        let name = job["name"].as_str().unwrap_or_default();
+        grouped
+            .entry((source.0, source.1, name))
+            .or_default()
+            .push(job.clone());
     }
     grouped
 }
@@ -355,12 +374,14 @@ fn log_args(host: &str, owner: &str, repo: &str, job_id: i64) -> Vec<String> {
 }
 
 fn extract_log_evidence(text: &str, patterns: &Option<Vec<String>>) -> Value {
-    let lines: Vec<&str> = text.lines().take(LOG_LINE_LIMIT).collect();
+    let omitted = text.lines().count().saturating_sub(LOG_LINE_LIMIT);
+    let lines: Vec<&str> = text.lines().skip(omitted).collect();
     json!({
-        "summary": test_summary(&lines),
-        "failureBlock": delimited_failure_block(&lines),
-        "errorMatches": error_matches(&lines, active_patterns(patterns)),
-        "exceptions": exception_blocks(&lines),
+        "omittedLogLines": omitted,
+        "summary": test_summary(&lines, omitted),
+        "failureBlock": delimited_failure_block(&lines, omitted),
+        "errorMatches": error_matches(&lines, active_patterns(patterns), omitted),
+        "exceptions": exception_blocks(&lines, omitted),
     })
 }
 
@@ -373,7 +394,7 @@ fn active_patterns(patterns: &Option<Vec<String>>) -> Vec<String> {
 
 /// Keep the last complete test summary: the latest `scenarios:` line and the
 /// `features:` line that precedes it, matching runners like Karate or Surefire.
-fn test_summary(lines: &[&str]) -> Value {
+fn test_summary(lines: &[&str], omitted: usize) -> Value {
     let Some(scenario_at) = (0..lines.len())
         .rev()
         .find(|&i| log_body(lines[i]).starts_with("scenarios:"))
@@ -385,18 +406,18 @@ fn test_summary(lines: &[&str]) -> Value {
         .find(|&i| log_body(lines[i]).starts_with("features:"));
     match feature_at {
         Some(feature_at) => json!({
-            "lineNumber": scenario_at + 1,
+            "lineNumber": omitted + scenario_at + 1,
             "text": [log_body(lines[feature_at]), log_body(lines[scenario_at])],
         }),
         None => json!({
-            "lineNumber": scenario_at + 1,
+            "lineNumber": omitted + scenario_at + 1,
             "text": [log_body(lines[scenario_at])],
         }),
     }
 }
 
 /// Return the last delimited block such as `>>> failed features:` ... `<<<`.
-fn delimited_failure_block(lines: &[&str]) -> Value {
+fn delimited_failure_block(lines: &[&str], omitted: usize) -> Value {
     let Some((start, marker)) = last_block_start(lines) else {
         return Value::Null;
     };
@@ -404,14 +425,14 @@ fn delimited_failure_block(lines: &[&str]) -> Value {
         .iter()
         .position(|line| log_body(line) == "<<<")
         .map(|offset| start + 1 + offset)
-        .unwrap_or(lines.len().min(start + 20));
-    let clipped: Vec<String> = lines[start..=end.min(lines.len() - 1)]
+        .unwrap_or_else(|| (lines.len() - 1).min(start + 20));
+    let clipped: Vec<String> = lines[start..=end]
         .iter()
         .map(|line| log_body(line).to_owned())
         .collect();
     json!({
-        "startLine": start + 1,
-        "endLine": end,
+        "startLine": omitted + start + 1,
+        "endLine": omitted + end + 1,
         "marker": marker,
         "text": clipped_block(&clipped),
     })
@@ -433,15 +454,20 @@ fn block_marker(line: &str) -> Option<String> {
 fn clipped_block(lines: &[String]) -> String {
     let mut text = lines.join("\n");
     if text.len() > BLOCK_LIMIT {
-        text.truncate(BLOCK_LIMIT);
-        text.push_str("\n... (truncated)");
+        let suffix = "\n... (truncated)";
+        let mut limit = BLOCK_LIMIT - suffix.len();
+        while !text.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        text.truncate(limit);
+        text.push_str(suffix);
     }
     text
 }
 
 /// Report up to `ERROR_MATCH_LIMIT` matches for the active filters, each with
 /// body, line number and a few context lines around the signature.
-fn error_matches(lines: &[&str], patterns: Vec<String>) -> Value {
+fn error_matches(lines: &[&str], patterns: Vec<String>, omitted: usize) -> Value {
     let mut matches = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         if matches.len() >= ERROR_MATCH_LIMIT {
@@ -449,7 +475,7 @@ fn error_matches(lines: &[&str], patterns: Vec<String>) -> Value {
         }
         if let Some(matched) = matched_pattern(log_body(line), &patterns) {
             matches.push(json!({
-                "lineNumber": index + 1,
+                "lineNumber": omitted + index + 1,
                 "matched": matched,
                 "text": log_body(line),
                 "context": context_around(lines, index),
@@ -480,7 +506,7 @@ fn context_around(lines: &[&str], index: usize) -> Vec<String> {
 /// block that runs until stack frames stop. These carry the full message —
 /// such as a truncated topic or consumer-group name — that single-line
 /// signature matches cut off.
-fn exception_blocks(lines: &[&str]) -> Value {
+fn exception_blocks(lines: &[&str], omitted: usize) -> Value {
     let headers = exception_headers(lines);
     if headers.is_empty() {
         return json!([]);
@@ -510,8 +536,8 @@ fn exception_blocks(lines: &[&str]) -> Value {
                 .map(|line| log_body(line).to_owned())
                 .collect();
             json!({
-                "startLine": start + 1,
-                "endLine": end + 1,
+                "startLine": omitted + start + 1,
+                "endLine": omitted + end + 1,
                 "text": clipped_block(&text),
             })
         })

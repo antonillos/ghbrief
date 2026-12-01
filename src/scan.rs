@@ -1,14 +1,28 @@
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::gh::{
-    active_login, normalize_host, run_gh, validate_repo_target, verify_graphql_viewer,
+    active_login, normalize_host, run_gh, validate_optional_cursor, validate_repo_target,
+    verify_graphql_viewer,
 };
 
 const QUERY: &str = include_str!("scan.graphql");
+const COMMENTS_QUERY: &str = r"
+    query($owner: String!, $repo: String!, $number: Int!, $cursor: String!) {
+      viewer { login }
+      repository(owner: $owner, name: $repo) {
+        issue(number: $number) {
+          comments(first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes { databaseId updatedAt body author { __typename login } }
+          }
+        }
+      }
+    }
+";
 
 /// FNV-1a 64-bit offset basis and prime, matching the reference algorithm.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -30,7 +44,8 @@ pub struct IssueDispatchScanInput {
 
 impl IssueDispatchScanInput {
     pub fn validate(&self, host: &str) -> Result<(), String> {
-        validate_repo_target(&self.owner, &self.repo, host)
+        validate_repo_target(&self.owner, &self.repo, host)?;
+        validate_optional_cursor(self.cursor.as_deref())
     }
 }
 
@@ -61,10 +76,11 @@ pub async fn issue_dispatch_scan_with_gh(
         .ok_or("Repository issues are unavailable to the active gh account.")?;
 
     let nodes = connection["nodes"].as_array().cloned().unwrap_or_default();
-    let issues: Vec<Value> = nodes
-        .into_iter()
-        .map(|node| shape_issue(node, &reviewer))
-        .collect();
+    let mut issues = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        complete_comments(&mut node, &input, gh_bin, &host, &login).await?;
+        issues.push(shape_issue(node, &reviewer));
+    }
 
     Ok(json!({
         "host": host,
@@ -96,8 +112,56 @@ fn scan_args(input: &IssueDispatchScanInput, host: &str) -> Vec<String> {
     args
 }
 
-fn shape_issue(node: Value, reviewer: &str) -> Value {
-    let mut issue = node.clone();
+async fn complete_comments(
+    issue: &mut Value,
+    input: &IssueDispatchScanInput,
+    gh_bin: &Path,
+    host: &str,
+    login: &str,
+) -> Result<(), String> {
+    let mut page = issue["comments"]["pageInfo"].clone();
+    let mut seen = BTreeSet::new();
+    while page["hasNextPage"] == true {
+        let cursor = page["endCursor"]
+            .as_str()
+            .filter(|cursor| !cursor.is_empty() && seen.insert(cursor.to_string()))
+            .ok_or("GitHub did not advance issue comment pagination.")?;
+        let number = issue["number"].as_i64().ok_or("Issue number is missing.")?;
+        let args = [
+            "api",
+            "graphql",
+            "--hostname",
+            host,
+            "-f",
+            &format!("query={COMMENTS_QUERY}"),
+            "-f",
+            &format!("owner={}", input.owner),
+            "-f",
+            &format!("repo={}", input.repo),
+            "-F",
+            &format!("number={number}"),
+            "-f",
+            &format!("cursor={cursor}"),
+        ];
+        let response: Value = run_gh(gh_bin, &args, "reading the next issue comment page").await?;
+        let data = verify_graphql_viewer(&response, login, "reading the next issue comment page")?;
+        let comments = &data["repository"]["issue"]["comments"];
+        let nodes = comments["nodes"]
+            .as_array()
+            .ok_or("Issue comment page is missing.")?;
+        let accumulated = issue["comments"]["nodes"]
+            .as_array_mut()
+            .ok_or("Initial issue comment page is missing.")?;
+        accumulated.extend(nodes.iter().cloned());
+        page = comments["pageInfo"].clone();
+        if !page["hasNextPage"].is_boolean() {
+            return Err("Issue comment pagination state is missing.".into());
+        }
+    }
+    Ok(())
+}
+
+fn shape_issue(mut issue: Value, reviewer: &str) -> Value {
     let (title, body) = (issue["title"].clone(), issue["body"].clone());
     let issue_type = issue["issueType"]["name"].clone();
     let labels: Vec<String> = issue["labels"]["nodes"]

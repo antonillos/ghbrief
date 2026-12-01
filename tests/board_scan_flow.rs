@@ -46,7 +46,6 @@ mod unix_board_tests {
         let mut fields = vec![
             json!({ "__typename": "ProjectV2ItemFieldUserValue" }),
             json!({ "__typename": "ProjectV2ItemFieldTextValue", "field": { "name": "Title" }, "text": "ignored title" }),
-            json!({ "__typename": "ProjectV2ItemFieldSingleSelectValue", "field": { "name": "Status" }, "name": status }),
             json!({ "__typename": "ProjectV2ItemFieldTextValue", "field": { "name": "Component" }, "text": "example-component" }),
         ];
         if let Some(sprint) = sprint {
@@ -59,6 +58,7 @@ mod unix_board_tests {
                 "state": "OPEN",
                 "repository": { "nameWithOwner": repo }
             },
+            "status": { "name": status },
             "fieldValues": { "nodes": fields }
         })
     }
@@ -71,6 +71,7 @@ mod unix_board_tests {
                 "state": state,
                 "repository": { "nameWithOwner": repo }
             },
+            "status": { "name": "In Progress" },
             "fieldValues": {
                 "nodes": [json!({ "__typename": "ProjectV2ItemFieldSingleSelectValue", "field": { "name": "Status" }, "name": "In Progress" })]
             }

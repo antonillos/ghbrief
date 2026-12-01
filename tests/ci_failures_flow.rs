@@ -285,6 +285,98 @@ mod unix_ci_tests {
     }
 
     #[tokio::test]
+    async fn keeps_same_named_jobs_from_distinct_workflows_separate() {
+        let mut response: Value = serde_json::from_str(&graphql_reply()).unwrap();
+        let suites = &mut response["data"]["repository"]["pullRequest"]["commit"]["nodes"][0]["commit"]
+            ["checkSuites"]["nodes"];
+        let mut failed = suite_node(101, "test", "FAILURE");
+        failed["workflowRun"]["workflow"] = json!({ "id": "WF_build" });
+        let mut passed = suite_node(102, "test", "SUCCESS");
+        passed["workflowRun"]["workflow"] = json!({ "id": "WF_lint" });
+        passed["checkRuns"]["nodes"][0]["completedAt"] = json!("2026-11-30T20:30:00Z");
+        *suites = json!([failed, passed]);
+        let result = run_ci_fixture(&response.to_string(), "").await;
+        assert_eq!(result["failingJobs"].as_array().unwrap().len(), 1);
+        assert_eq!(result["failingJobs"][0]["workflowId"], "WF_build");
+        assert_eq!(result["failingJobs"][0]["conclusion"], "FAILURE");
+    }
+
+    #[tokio::test]
+    async fn keeps_distinct_suites_separate_when_workflow_identity_is_missing() {
+        let mut response: Value = serde_json::from_str(&graphql_reply()).unwrap();
+        let suites = &mut response["data"]["repository"]["pullRequest"]["commit"]["nodes"][0]["commit"]
+            ["checkSuites"]["nodes"];
+        let mut failed = suite_node(101, "test", "FAILURE");
+        failed["id"] = json!("CS_build");
+        failed["app"] = json!({ "id": "APP_actions" });
+        let mut passed = suite_node(102, "test", "SUCCESS");
+        passed["id"] = json!("CS_lint");
+        passed["app"] = json!({ "id": "APP_actions" });
+        passed["checkRuns"]["nodes"][0]["completedAt"] = json!("2026-11-30T20:30:00Z");
+        *suites = json!([failed, passed]);
+        let result = run_ci_fixture(&response.to_string(), "").await;
+        assert_eq!(result["failingJobs"].as_array().unwrap().len(), 1);
+        assert_eq!(result["failingJobs"][0]["checkSuiteId"], "CS_build");
+    }
+
+    #[tokio::test]
+    async fn reports_partial_check_coverage_when_a_suite_has_more_runs() {
+        let mut response: Value = serde_json::from_str(&graphql_reply()).unwrap();
+        let suites = &mut response["data"]["repository"]["pullRequest"]["commit"]["nodes"][0]["commit"]
+            ["checkSuites"]["nodes"];
+        let mut passed = suite_node(101, "test", "SUCCESS");
+        passed["checkRuns"]["pageInfo"] = json!({ "hasNextPage": true, "endCursor": "MORE" });
+        *suites = json!([passed]);
+        let result = run_ci_fixture(&response.to_string(), "").await;
+        assert_eq!(result["failingJobs"], json!([]));
+        assert_eq!(result["hasMoreSuites"], false);
+        assert_eq!(result["hasMoreCheckRuns"], true);
+        assert!(result["message"].as_str().unwrap().contains("Some checks"));
+    }
+
+    #[tokio::test]
+    async fn reports_the_summary_from_the_tail_with_original_line_numbers() {
+        let log = format!("{}features: 1\nscenarios: 1", "progress\n".repeat(40_001));
+        let result = run_ci_fixture(&graphql_reply(), &log).await;
+        let evidence = &result["jobLogs"][0]["evidence"];
+        assert_eq!(
+            evidence["summary"]["text"],
+            json!(["features: 1", "scenarios: 1"])
+        );
+        assert_eq!(evidence["summary"]["lineNumber"], 40_003);
+        assert_eq!(evidence["omittedLogLines"], 3);
+    }
+
+    #[tokio::test]
+    async fn clips_multibyte_failure_evidence_within_the_byte_budget() {
+        let log = format!(">>> failed features:\n{}\n<<<\n", "界".repeat(5000));
+        let result = run_ci_fixture(&graphql_reply(), &log).await;
+        let block = &result["jobLogs"][0]["evidence"]["failureBlock"];
+        let clipped = block["text"].as_str().unwrap();
+        assert!(clipped.ends_with("... (truncated)"));
+        assert!(clipped.len() <= 12_000);
+        assert_eq!(block["endLine"], 3);
+    }
+
+    #[test]
+    fn strips_actions_timestamps_and_preserves_digit_led_log_messages() {
+        use ghbrief::gh::log_body;
+
+        assert_eq!(log_body("2026-11-30T20:28:42Z café"), "café");
+        assert_eq!(log_body("\u{feff}2026-11-30T20:28:42.12Z "), "");
+        let message = "1 étape terminée avec succès, sans incident";
+        assert_eq!(log_body(message), message);
+    }
+
+    async fn run_ci_fixture(graphql: &str, log: &str) -> Value {
+        let script = mock_script(graphql, log);
+        let (dir, gh_path) = write_mock_gh(&script);
+        let result = ci_failures_with_gh(base_input(), &gh_path).await;
+        let _ = fs::remove_dir_all(dir);
+        result.expect("CI bundle")
+    }
+
+    #[tokio::test]
     async fn reports_no_failures_when_all_checks_pass() {
         let all_green = json!({
             "data": {

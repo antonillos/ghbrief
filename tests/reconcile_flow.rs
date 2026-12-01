@@ -118,10 +118,13 @@ mod unix_reconcile_tests {
         let min_ok = json!({
             "data": { "minimizeComment": { "minimizedComment": { "isMinimized": true, "minimizedReason": "outdated" } } }
         });
-        let react_ok = json!({ "data": { "ok": true } });
+        let add_ok =
+            json!({ "data": { "addReaction": { "reaction": { "content": "THUMBS_UP" } } } });
+        let remove_ok =
+            json!({ "data": { "removeReaction": { "reaction": { "content": "EYES" } } } });
 
         let script = format!(
-            "if [ \"$1\" = \"auth\" ]; then\n  printf '%s\\n' '{auth}'\nelse\n  case \"$*\" in\n    *issueOrPullRequest*) printf '%s\\n' '{inspect}' ;;\n    *minimizeComment*) printf '%s\\n' '{min_ok}' ;;\n    *) printf '%s\\n' '{react_ok}' ;;\n  esac\nfi"
+            "if [ \"$1\" = \"auth\" ]; then\n  printf '%s\\n' '{auth}'\nelse\n  case \"$*\" in\n    *issueOrPullRequest*) printf '%s\\n' '{inspect}' ;;\n    *minimizeComment*) printf '%s\\n' '{min_ok}' ;;\n    *addReaction*) printf '%s\\n' '{add_ok}' ;;\n    *removeReaction*) printf '%s\\n' '{remove_ok}' ;;\n    *) exit 9 ;;\n  esac\nfi"
         );
 
         let (dir, gh_path) = write_mock_gh(&script);
@@ -142,6 +145,77 @@ mod unix_reconcile_tests {
         let unminimized = res["unminimized"].as_array().unwrap();
         assert_eq!(unminimized[0]["status"], "skipped");
         assert_eq!(unminimized[0]["reason"], "non_outdated_moderation_reason");
+    }
+
+    #[tokio::test]
+    async fn reports_successful_add_when_removing_the_old_reaction_fails() {
+        let output = reconcile_reaction_fixture(true).await;
+        let outcome = &output["reactions"];
+        assert_eq!(outcome["status"], "partial");
+        assert_eq!(outcome["added"], "THUMBS_UP");
+        assert_eq!(outcome["removed"], json!([]));
+        assert_eq!(outcome["changes"][0]["status"], "applied");
+        assert_eq!(outcome["changes"][1]["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn preserves_old_reactions_when_adding_the_new_reaction_fails() {
+        let output = reconcile_reaction_fixture(false).await;
+        let outcome = &output["reactions"];
+        assert_eq!(outcome["status"], "failed");
+        assert!(outcome["added"].is_null());
+        assert_eq!(outcome["removed"], json!([]));
+        assert_eq!(outcome["changes"][0]["status"], "failed");
+        assert_eq!(outcome["changes"][1]["status"], "skipped");
+    }
+
+    #[tokio::test]
+    async fn restores_outdated_comments_with_the_unminimize_permission() {
+        let mut inspect = inspect_fixture();
+        let comment = &mut inspect["data"]["nodes"][2];
+        comment["minimizedReason"] = json!("outdated");
+        comment["viewerCanMinimize"] = json!(false);
+        comment["viewerCanUnminimize"] = json!(true);
+        let result = json!({
+            "data": { "unminimizeComment": { "unminimizedComment": { "isMinimized": false } } }
+        });
+        let script = mutation_script(&inspect, &format!("printf '%s\\n' '{result}'"));
+        let mut input = base_input();
+        input.status_reaction = None;
+        input.minimize_comment_ids = None;
+        let result = run_reconcile_fixture(input, &script).await;
+        assert_eq!(result["unminimized"][0]["status"], "unminimized");
+    }
+
+    async fn reconcile_reaction_fixture(add_succeeds: bool) -> Value {
+        let add_result = if add_succeeds {
+            let response =
+                json!({ "data": { "addReaction": { "reaction": { "content": "THUMBS_UP" } } } });
+            format!("printf '%s\\n' '{response}'")
+        } else {
+            "exit 1".into()
+        };
+        let script = mutation_script(&inspect_fixture(), &add_result);
+        let mut input = base_input();
+        input.minimize_comment_ids = None;
+        input.unminimize_comment_ids = None;
+        run_reconcile_fixture(input, &script).await
+    }
+
+    fn mutation_script(inspect: &Value, response: &str) -> String {
+        let auth = json!({
+            "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
+        });
+        format!(
+            "if [ \"$1\" = auth ]; then\n  printf '%s\\n' '{auth}'\nelse\n  case \"$*\" in\n    *issueOrPullRequest*) printf '%s\\n' '{inspect}' ;;\n    *addReaction*|*unminimizeComment*) {response} ;;\n    *) exit 9 ;;\n  esac\nfi"
+        )
+    }
+
+    async fn run_reconcile_fixture(input: ReconcileInput, script: &str) -> Value {
+        let (dir, gh_path) = write_mock_gh(script);
+        let output = reconcile_verdict_with_gh(input, &gh_path).await;
+        let _ = fs::remove_dir_all(dir);
+        output.expect("reconcile returns per-operation results")
     }
 
     #[tokio::test]

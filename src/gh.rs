@@ -231,16 +231,32 @@ pub async fn run_gh_text(
 /// GitHub prepends to the first line.
 pub fn log_body(line: &str) -> &str {
     let without_bom = line.trim_start_matches('\u{feff}');
-    let is_timestamped = without_bom
-        .as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_digit())
-        && without_bom.len() > 29;
-    if is_timestamped {
-        &without_bom[29..]
-    } else {
-        without_bom
-    }
+    without_bom
+        .split_once(' ')
+        .filter(|(prefix, _)| is_actions_timestamp(prefix.as_bytes()))
+        .map_or(without_bom, |(_, body)| body)
+}
+
+fn is_actions_timestamp(prefix: &[u8]) -> bool {
+    let Some((date_time, fraction)) = prefix
+        .strip_suffix(b"Z")
+        .and_then(|utc| utc.split_at_checked(19))
+    else {
+        return false;
+    };
+    date_time
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            10 => *byte == b'T',
+            13 | 16 => *byte == b':',
+            _ => byte.is_ascii_digit(),
+        })
+        && (fraction.is_empty()
+            || fraction.strip_prefix(b".").is_some_and(|digits| {
+                (1..=9).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+            }))
 }
 
 fn map_spawn_error(error: &std::io::Error, operation: &str) -> String {

@@ -138,7 +138,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Atomically synchronize review-status reactions (eyes/+1/-1/confused/clear) and minimize or unminimize viewer-owned OUTDATED comments on an issue or PR.",
+        description = "Synchronize review-status reactions (eyes/+1/-1/confused/clear) and reconcile viewer-owned OUTDATED comments on an issue or PR. Returns outcomes for individual updates.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

@@ -22,6 +22,9 @@ query($org: String!, $number: Int!, $cursor: String, $first: Int!) {
               repository { nameWithOwner }
             }
           }
+          status: fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name }
+          }
           fieldValues(first: 8) {
             nodes {
               __typename

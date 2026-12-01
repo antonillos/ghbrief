@@ -41,8 +41,8 @@ Scans open pull requests in ascending creation order (`CREATED_AT`) for queue se
 
 Scans open issues in descending creation order with a stable per-issue fingerprint for scheduled triage dedup — the dispatcher decides which issues changed without reading any title, body or comment into the chat:
 
-- **`fingerprint`:** FNV-1a 64-bit hex (`016x`) over `JSON.stringify` of the canonical object `{title, body, issueEditRevision: null, comments: [{id, updatedAt, body}]}` — comments from accounts other than the reviewer (`reviewer_login`, default: the active gh account; bots included), ordered by numeric comment ID. The exact same value the reference JavaScript algorithm produces, computed inside the binary.
-- Each node returns `number`, `createdAt`, `issueType` (name or null), `labels` (up to 10 names, with `labelsHaveMore` when more exist), `commentCount`, `commentsHaveNextPage`, `commentsCursor` (when an issue's comments exceed one page of 100), and the `fingerprint`. The metadata supports skip classification (for example deployment or release tickets) without reading bodies; titles, bodies, labels beyond 10 and comments are consumed in-binary and never returned.
+- **`fingerprint`:** FNV-1a 64-bit hex (`016x`) over `JSON.stringify` of the canonical object `{title, body, issueEditRevision: null, comments: [{id, updatedAt, body}]}`. The server reads all comment pages, excludes the reviewer’s comments (`reviewer_login`, default: the active gh account), retains bot comments, and orders them by numeric ID. If comment pagination fails, the scan returns an error.
+- Each node returns `number`, `createdAt`, `issueType` (name or null), `labels` (up to 10 names, with `labelsHaveMore` when more exist), `commentCount`, `commentsHaveNextPage` and `commentsCursor` for the first page of up to 100 comments, and the complete `fingerprint`. The metadata supports skip classification (for example deployment or release tickets) without reading bodies.
 - `changedFingerprint` semantics unchanged: same fingerprint after completed publication means skip; different fingerprint means dispatch.
 - Paginate with `cursor` set to `issues.pageInfo.endCursor` while `hasNextPage` is `true`.
 
@@ -61,26 +61,27 @@ Collects issue specification readiness context in a single GraphQL request:
 
 Idempotently reconciles review-status reactions and superseded verdict comment visibility on an issue or pull request after verifying `viewer == expected_login`:
 
-- **`status_reaction`:** `"eyes"`, `"+1"` (`"thumbs_up"`), `"-1"` (`"thumbs_down"`), `"confused"`, or `"clear"`. Removes any conflicting reaction in the managed status set (`EYES`, `THUMBS_UP`, `THUMBS_DOWN`, `CONFUSED`) via GraphQL `removeReaction`, leaves unrelated reactions (such as `HEART`) untouched, and adds the target reaction if missing.
-- **`minimize_comment_ids` / `unminimize_comment_ids`:** GraphQL comment node IDs (`IC_...`). Verifies each comment belongs to the target `owner/repo#number`, is authored by `viewer`, and has `viewerCanMinimize: true`. Minimizes with classifier `OUTDATED` and only unminimizes comments whose existing `minimizedReason` is `outdated`, preserving any other moderation reason.
+- **`status_reaction`:** `"eyes"`, `"+1"` (`"thumbs_up"`), `"-1"` (`"thumbs_down"`), `"confused"`, or `"clear"`. Adds the target reaction if missing, then removes conflicting reactions in the managed status set (`EYES`, `THUMBS_UP`, `THUMBS_DOWN`, `CONFUSED`). If the add fails, removal is skipped. The result reports `reactions.status` (`synced`, `partial`, `failed`, or `unchanged`) and individual mutation outcomes in `reactions.changes` when a status is requested.
+- **`minimize_comment_ids` / `unminimize_comment_ids`:** GraphQL comment node IDs (`IC_...`). Verifies the comment belongs to the target `owner/repo#number` and was authored by `viewer`. Checks `viewerCanMinimize` or `viewerCanUnminimize` when a change is needed. It minimizes with the `OUTDATED` classifier and restores only comments minimized as `outdated`.
 
 ## `ci_failures`
 
 Replaces the check-run hunting and full tail dumps of failed CI jobs with one call. Groups head-commit checks, selects jobs whose latest attempt failed (including completed suites whose aggregated check carries the suite `FAILURE`), and downloads only those jobs' logs, extracting evidence inside the binary (never the full log into the chat):
 
-- **`failingJobs`:** grouped check runs, newest attempts first (`attempts`, default 3), with `conclusion`, `status`, `completedAt`, `workflowRunId`, `runAttempt`, and `suiteConclusion`.
+- **`failingJobs`:** check runs grouped by source and job name, newest attempts first (`attempts`, default 3). The source is the workflow when available, with the check suite or integration as fallbacks. Each run includes `conclusion`, `status`, `completedAt`, `workflowRunId`, `runAttempt`, and `suiteConclusion`.
 - **`summary`:** the last `features:`/`scenarios:` pair of the log (Karate, Surefire and similar runners), trimmed of Actions timestamps.
 - **`failureBlock`:** the last delimited block such as `>>> failed features:` ... `<<<` (or any `>>> ...` marker), clamped to a 12 KB budget.
 - **`exceptions`:** up to 6 recent exception blocks — a class-qualified `foo.BarException: message` header (or `Caused by:` chain) through its stack frames — carrying the full untruncated message, such as a complete topic or consumer-group name that single-line signature matches would cut off.
 - **`errorMatches`:** up to 10 matches of substring filters against timestamp-less log lines, each with line number, matched pattern and 2 lines of context on either side. `error_patterns` replaces the default set (`Cannot decode`, `Expected field name not found`, `BUILD FAILURE`, `Failing scenarios`, `>>> failed features`, `<<< FAILURE`, `AssertionFailedError`, `[ERROR]`, `Process completed with exit code`).
 - **`logAvailability`:** `"available"` or `"unavailable"` per job; aggregated checks without their own log report `unavailable` with the error reason.
-- **`hasMoreSuites`:** when head-commit check suites exceed one page of 50.
+- **`hasMoreSuites`** and **`hasMoreCheckRuns`** indicate when results cover only the first 50 suites or the first 50 checks of a returned suite.
+- **`omittedLogLines`:** count of earlier log lines omitted when extracting evidence from the final 40,000 lines. Evidence keeps original line numbers.
 
 ## `board_scan`
 
 Scans a ProjectV2 board (organization-owned) for conflict screening without pulling the whole board into the chat:
 
-- Each item returns `type` (`Issue` or `PullRequest`), `number`, `state`, `repository` (`nameWithOwner`), `status` (the item's `Status` single-select value) and `fields`: a compacted, sorted `[name, value]` list (single-select names, text values, iteration titles; the generated `Title` field is dropped).
+- Each item returns `type` (`Issue` or `PullRequest`), `number`, `state`, `repository` (`nameWithOwner`), `status` (the item's `Status` single-select value, fetched independently of the compact fields) and `fields`: a compacted, sorted `[name, value]` list (single-select names, text values, iteration titles; the generated `Title` field is dropped).
 - **Filters:** `repository` matches the full `nameWithOwner` or the short repo name, case-insensitively; `status` matches the item's `Status` value, case-insensitively.
 - **Auto-pagination:** with any filter active, the binary follows `items.pageInfo` across up to 5 pages of 100 items per call, then returns `nextCursor` to continue sweeping the rest of the board. Without filters it returns one page plus `nextCursor` (`autoPaged: false`).
 - `totalItems` reports the board's total item count either way.

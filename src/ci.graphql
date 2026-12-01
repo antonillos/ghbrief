@@ -14,12 +14,15 @@ query($owner: String!, $repo: String!, $number: Int!) {
               totalCount
               pageInfo { hasNextPage endCursor }
               nodes {
+                id
                 conclusion
+                app { id }
                 workflowRun {
                   databaseId
                   runAttempt
                   runNumber
                   url
+                  workflow { id }
                 }
                 checkRuns(first: 50) {
                   totalCount

@@ -164,14 +164,9 @@ fn shape_item(node: Value, input: &BoardScanInput) -> Option<Value> {
         .filter_map(field_entry)
         .collect();
     fields.sort();
-    let status = fields
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("status"))
-        .map(|(_, value)| value.clone());
+    let status = node["status"]["name"].as_str();
     if let Some(wanted) = input.status.as_deref()
-        && status
-            .as_deref()
-            .is_none_or(|value| !value.eq_ignore_ascii_case(wanted))
+        && status.is_none_or(|value| !value.eq_ignore_ascii_case(wanted))
     {
         return None;
     }
