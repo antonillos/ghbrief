@@ -4,7 +4,7 @@ A local Rust MCP server for compact GitHub pull request review, dispatch, issue 
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, or `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
+Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`, or `board_scan` with `{"org":"octocat","number":1972,"repository":"example"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
 
 ## `pr_review_bundle`
 
@@ -74,4 +74,13 @@ Replaces the check-run hunting and full tail dumps of failed CI jobs with one ca
 - **`errorMatches`:** up to 10 matches of substring filters against timestamp-less log lines, each with line number, matched pattern and 2 lines of context on either side. `error_patterns` replaces the default set (`Cannot decode`, `Expected field name not found`, `BUILD FAILURE`, `Failing scenarios`, `>>> failed features`, `<<< FAILURE`, `AssertionFailedError`, `[ERROR]`, `Process completed with exit code`).
 - **`logAvailability`:** `"available"` or `"unavailable"` per job; aggregated checks without their own log report `unavailable` with the error reason.
 - **`hasMoreSuites`:** when head-commit check suites exceed one page of 50.
+
+## `board_scan`
+
+Scans a ProjectV2 board (organization-owned) for conflict screening without pulling the whole board into the chat:
+
+- Each item returns `type` (`Issue` or `PullRequest`), `number`, `state`, `repository` (`nameWithOwner`), `status` (the item's `Status` single-select value) and `fields`: a compacted, sorted `[name, value]` list (single-select names, text values, iteration titles; the generated `Title` field is dropped).
+- **Filters:** `repository` matches the full `nameWithOwner` or the short repo name, case-insensitively; `status` matches the item's `Status` value, case-insensitively.
+- **Auto-pagination:** with any filter active, the binary follows `items.pageInfo` across up to 5 pages of 100 items per call, then returns `nextCursor` to continue sweeping the rest of the board. Without filters it returns one page plus `nextCursor` (`autoPaged: false`).
+- `totalItems` reports the board's total item count either way.
 

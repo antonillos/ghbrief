@@ -1,0 +1,46 @@
+query($org: String!, $number: Int!, $cursor: String, $first: Int!) {
+  viewer { login }
+  organization(login: $org) {
+    projectV2(number: $number) {
+      title
+      number
+      owner { __typename }
+      items(first: $first, after: $cursor) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          content {
+            __typename
+            ... on Issue {
+              number
+              state
+              repository { nameWithOwner }
+            }
+            ... on PullRequest {
+              number
+              state
+              repository { nameWithOwner }
+            }
+          }
+          fieldValues(first: 8) {
+            nodes {
+              __typename
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                field { ... on ProjectV2SingleSelectField { name } }
+              }
+              ... on ProjectV2ItemFieldTextValue {
+                text
+                field { ... on ProjectV2FieldCommon { name } }
+              }
+              ... on ProjectV2ItemFieldIterationValue {
+                title
+                field { ... on ProjectV2IterationField { name } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

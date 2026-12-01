@@ -1,3 +1,4 @@
+pub mod board;
 pub mod ci;
 pub mod dispatch;
 pub mod gh;
@@ -6,6 +7,7 @@ pub mod review;
 pub mod scan;
 pub mod triage;
 
+use board::{BoardScanInput, board_scan};
 use ci::{CiFailuresInput, ci_failures};
 use dispatch::{DispatchScanInput, dispatch_scan};
 use reconcile::{ReconcileInput, reconcile_verdict};
@@ -118,6 +120,21 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(ci_failures(input).await)
+    }
+
+    #[tool(
+        description = "Scan ProjectV2 board items with compacted fields and optional repository/status filters for conflict screening, returning only numbers, states and field values.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn board_scan(
+        &self,
+        Parameters(input): Parameters<BoardScanInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(board_scan(input).await)
     }
 
     #[tool(
