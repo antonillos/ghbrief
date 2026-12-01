@@ -163,6 +163,8 @@ mod unix_reconcile_tests {
         let output = reconcile_reaction_fixture(false).await;
         let outcome = &output["reactions"];
         assert_eq!(outcome["status"], "failed");
+        assert!(output["message"].is_string());
+        assert_eq!(output["minimized"], json!([]));
         assert!(outcome["added"].is_null());
         assert_eq!(outcome["removed"], json!([]));
         assert_eq!(outcome["changes"][0]["status"], "failed");
@@ -197,7 +199,7 @@ mod unix_reconcile_tests {
         };
         let script = mutation_script(&inspect_fixture(), &add_result);
         let mut input = base_input();
-        input.minimize_comment_ids = None;
+        input.minimize_comment_ids = Some(vec!["IC_own".into()]);
         input.unminimize_comment_ids = None;
         run_reconcile_fixture(input, &script).await
     }

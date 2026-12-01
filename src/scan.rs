@@ -17,7 +17,7 @@ const COMMENTS_QUERY: &str = r"
         issue(number: $number) {
           comments(first: 100, after: $cursor) {
             pageInfo { hasNextPage endCursor }
-            nodes { databaseId updatedAt body author { __typename login } }
+            nodes { databaseId: fullDatabaseId updatedAt body author { __typename login } }
           }
         }
       }
@@ -79,7 +79,7 @@ pub async fn issue_dispatch_scan_with_gh(
     let mut issues = Vec::with_capacity(nodes.len());
     for mut node in nodes {
         complete_comments(&mut node, &input, gh_bin, &host, &login).await?;
-        issues.push(shape_issue(node, &reviewer));
+        issues.push(shape_issue(node, &reviewer)?);
     }
 
     Ok(json!({
@@ -161,7 +161,7 @@ async fn complete_comments(
     Ok(())
 }
 
-fn shape_issue(mut issue: Value, reviewer: &str) -> Value {
+fn shape_issue(mut issue: Value, reviewer: &str) -> Result<Value, String> {
     let (title, body) = (issue["title"].clone(), issue["body"].clone());
     let issue_type = issue["issueType"]["name"].clone();
     let labels: Vec<String> = issue["labels"]["nodes"]
@@ -182,15 +182,19 @@ fn shape_issue(mut issue: Value, reviewer: &str) -> Value {
     let mut selected: Vec<(i64, String, String)> = nodes
         .iter()
         .filter(|comment| !is_reviewer(comment, reviewer))
-        .filter_map(|comment| {
-            let id = comment["databaseId"].as_i64()?;
-            Some((
+        .map(|comment| {
+            let raw = &comment["databaseId"];
+            let id = raw
+                .as_i64()
+                .or_else(|| raw.as_str()?.parse().ok())
+                .ok_or("Missing or invalid issue comment ID.")?;
+            Ok((
                 id,
                 comment["updatedAt"].as_str().unwrap_or_default().to_owned(),
                 comment["body"].as_str().unwrap_or_default().to_owned(),
             ))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     selected.sort_by_key(|(id, _, _)| *id);
 
     let fingerprint = fingerprint(&title, &body, &selected);
@@ -215,7 +219,7 @@ fn shape_issue(mut issue: Value, reviewer: &str) -> Value {
         map.remove("body");
         map.remove("title");
     }
-    issue
+    Ok(issue)
 }
 
 fn is_reviewer(comment: &Value, reviewer: &str) -> bool {

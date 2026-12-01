@@ -306,7 +306,7 @@ mod unix_scan_tests {
                 "viewer": { "login": "reviewer-user" },
                 "repository": { "issue": { "comments": {
                     "pageInfo": { "hasNextPage": repeats_cursor, "endCursor": "MORE" },
-                    "nodes": [{ "databaseId": 101, "body": body }]
+                    "nodes": [{ "databaseId": "4200000000", "body": body }]
                 } } }
             }
         });
@@ -318,6 +318,17 @@ mod unix_scan_tests {
         let output = issue_dispatch_scan_with_gh(base_input(), &gh_path).await;
         let _ = fs::remove_dir_all(dir);
         output
+    }
+
+    #[tokio::test]
+    async fn rejects_fingerprinting_when_a_comment_has_no_id() {
+        let mut payload: Value = serde_json::from_str(&graphql_payload()).unwrap();
+        payload["data"]["repository"]["issues"]["nodes"][0]["comments"]["nodes"][0]["databaseId"] =
+            Value::Null;
+        let (dir, gh_path) = write_mock_gh(&mock_script(&payload.to_string()));
+        let result = issue_dispatch_scan_with_gh(base_input(), &gh_path).await;
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(result.unwrap_err(), "Missing or invalid issue comment ID.");
     }
 
     #[test]

@@ -285,6 +285,23 @@ mod unix_ci_tests {
     }
 
     #[tokio::test]
+    async fn running_retry_supersedes_a_failed_attempt() {
+        let mut response: Value = serde_json::from_str(&graphql_reply()).unwrap();
+        let failed = suite_node(101, "test", "FAILURE");
+        let mut running = failed.clone();
+        running["workflowRun"]["runAttempt"] = json!(2);
+        let check = &mut running["checkRuns"]["nodes"][0];
+        check["status"] = json!("IN_PROGRESS");
+        check["conclusion"] = Value::Null;
+        check["completedAt"] = Value::Null;
+        response["data"]["repository"]["pullRequest"]["commit"]["nodes"][0]["commit"]["checkSuites"]
+            ["nodes"] = json!([failed, running]);
+        let result = run_ci_fixture(&response.to_string(), "").await;
+        assert_eq!(result["failingJobs"], json!([]));
+        assert!(result["jobLogs"].is_null());
+    }
+
+    #[tokio::test]
     async fn keeps_same_named_jobs_from_distinct_workflows_separate() {
         let mut response: Value = serde_json::from_str(&graphql_reply()).unwrap();
         let suites = &mut response["data"]["repository"]["pullRequest"]["commit"]["nodes"][0]["commit"]

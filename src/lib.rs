@@ -153,7 +153,12 @@ impl Ghbrief {
             Ok(permit) => permit,
             Err(err) => return err,
         };
-        into_tool_result(reconcile_verdict(input).await)
+        match reconcile_verdict(input).await {
+            Ok(outcome) if outcome.get("message").is_some() => {
+                CallToolResult::structured_error(outcome)
+            }
+            result => into_tool_result(result),
+        }
     }
 }
 

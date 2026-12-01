@@ -203,6 +203,7 @@ fn append_suite_jobs(jobs: &mut Vec<Value>, suite: &Value) {
             if let Some(run_id) = run["databaseId"].as_i64() {
                 map.insert("workflowRunId".into(), json!(run_id));
                 map.insert("runAttempt".into(), json!(run["runAttempt"]));
+                map.insert("runNumber".into(), run["runNumber"].clone());
             }
         }
         jobs.push(job);
@@ -263,10 +264,12 @@ fn recent_attempts(mut attempts: Vec<Value>, limit: u32) -> Vec<Value> {
 fn newest_first(attempts: &[Value]) -> Vec<Value> {
     let mut sorted: Vec<Value> = attempts.to_vec();
     sorted.sort_unstable_by(|a, b| {
-        b["completedAt"]
-            .as_str()
-            .unwrap_or_default()
-            .cmp(a["completedAt"].as_str().unwrap_or_default())
+        let rank = |job: &Value| (job["runNumber"].as_u64(), job["runAttempt"].as_u64());
+        rank(b)
+            .cmp(&rank(a))
+            .then_with(|| b["startedAt"].as_str().cmp(&a["startedAt"].as_str()))
+            .then_with(|| b["databaseId"].as_i64().cmp(&a["databaseId"].as_i64()))
+            .then_with(|| b["completedAt"].as_str().cmp(&a["completedAt"].as_str()))
     });
     sorted
 }

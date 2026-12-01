@@ -141,29 +141,19 @@ pub async fn reconcile_verdict_with_gh(
     )
     .await?;
 
+    if matches!(
+        reaction_outcome["status"].as_str(),
+        Some("failed" | "partial")
+    ) {
+        return Ok(json!({
+            "message": "Reaction reconciliation failed. Comment visibility updates were skipped.",
+            "host": host, "viewer": login, "targetUrl": subject["url"],
+            "reactions": reaction_outcome, "minimized": [], "unminimized": []
+        }));
+    }
     let full_repo = format!("{}/{}", input.owner, input.repo);
-    let minimized = apply_comment_changes(
-        gh_bin,
-        &host,
-        input.minimize_comment_ids.as_deref().unwrap_or_default(),
-        &inspect["nodes"],
-        &login,
-        &full_repo,
-        input.number,
-        true,
-    )
-    .await;
-    let unminimized = apply_comment_changes(
-        gh_bin,
-        &host,
-        input.unminimize_comment_ids.as_deref().unwrap_or_default(),
-        &inspect["nodes"],
-        &login,
-        &full_repo,
-        input.number,
-        false,
-    )
-    .await;
+    let (minimized, unminimized) =
+        reconcile_comments(gh_bin, &host, &input, &inspect, &login, &full_repo).await;
 
     Ok(json!({
         "host": host,
@@ -173,6 +163,40 @@ pub async fn reconcile_verdict_with_gh(
         "minimized": minimized,
         "unminimized": unminimized,
     }))
+}
+
+async fn reconcile_comments(
+    gh_bin: &Path,
+    host: &str,
+    input: &ReconcileInput,
+    inspect: &Value,
+    login: &str,
+    full_repo: &str,
+) -> (Vec<Value>, Vec<Value>) {
+    let minimized = apply_comment_changes(
+        gh_bin,
+        host,
+        input.minimize_comment_ids.as_deref().unwrap_or_default(),
+        &inspect["nodes"],
+        login,
+        full_repo,
+        input.number,
+        true,
+    )
+    .await;
+    let unminimized = apply_comment_changes(
+        gh_bin,
+        host,
+        input.unminimize_comment_ids.as_deref().unwrap_or_default(),
+        &inspect["nodes"],
+        login,
+        full_repo,
+        input.number,
+        false,
+    )
+    .await;
+
+    (minimized, unminimized)
 }
 
 fn collect_unique_ids(input: &ReconcileInput) -> Vec<String> {

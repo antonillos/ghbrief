@@ -16,7 +16,7 @@ query($owner: String!, $repo: String!, $cursor: String) {
           totalCount
           pageInfo { hasNextPage endCursor }
           nodes {
-            databaseId
+            databaseId: fullDatabaseId
             updatedAt
             body
             author { __typename login }
