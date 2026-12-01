@@ -4,7 +4,7 @@ A local Rust MCP server for compact GitHub pull request review, dispatch, issue 
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, or `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
+Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, or `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
 
 ## `pr_review_bundle`
 
@@ -36,6 +36,15 @@ Scans open pull requests in ascending creation order (`CREATED_AT`) for queue se
 - Returns `branchComparison` (`aheadBy`, `behindBy`, `compareStatus`, `mergeBaseSha`) concurrently against each PR's live base branch tip.
 - Includes `viewerReview`, `viewerApprovedCurrentHead`, `activeViewerReactions` (reaction names currently set by the active viewer), and `checksState` for `headRefOid`.
 - Paginate with `cursor` set to `pullRequests.pageInfo.endCursor` while `hasNextPage` is `true`, even if all entries on a page were skipped drafts.
+
+## `issue_dispatch_scan`
+
+Scans open issues in descending creation order with a stable per-issue fingerprint for scheduled triage dedup — the dispatcher decides which issues changed without reading any title, body or comment into the chat:
+
+- **`fingerprint`:** FNV-1a 64-bit hex (`016x`) over `JSON.stringify` of the canonical object `{title, body, issueEditRevision: null, comments: [{id, updatedAt, body}]}` — comments from accounts other than the reviewer (`reviewer_login`, default: the active gh account; bots included), ordered by numeric comment ID. The exact same value the reference JavaScript algorithm produces, computed inside the binary.
+- Each node returns `number`, `createdAt`, `commentCount`, `commentsHaveNextPage`, `commentsCursor` (when an issue's comments exceed one page of 100), and the `fingerprint`; titles, bodies and comments are consumed in-binary and never returned.
+- `changedFingerprint` semantics unchanged: same fingerprint after completed publication means skip; different fingerprint means dispatch.
+- Paginate with `cursor` set to `issues.pageInfo.endCursor` while `hasNextPage` is `true`.
 
 ## `issue_triage_bundle`
 

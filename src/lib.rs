@@ -3,6 +3,7 @@ pub mod dispatch;
 pub mod gh;
 pub mod reconcile;
 pub mod review;
+pub mod scan;
 pub mod triage;
 
 use ci::{CiFailuresInput, ci_failures};
@@ -10,6 +11,7 @@ use dispatch::{DispatchScanInput, dispatch_scan};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
+use scan::{IssueDispatchScanInput, issue_dispatch_scan};
 use serde_json::json;
 use tokio::sync::Semaphore;
 use triage::{IssueTriageInput, issue_triage_bundle};
@@ -71,6 +73,21 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(dispatch_scan(input).await)
+    }
+
+    #[tool(
+        description = "Scan open issues with a stable FNV-1a fingerprint over title, body and non-reviewer comments for scheduled triage dedup, returning only counts and the hex fingerprint per issue.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn issue_dispatch_scan(
+        &self,
+        Parameters(input): Parameters<IssueDispatchScanInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(issue_dispatch_scan(input).await)
     }
 
     #[tool(

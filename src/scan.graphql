@@ -1,0 +1,24 @@
+query($owner: String!, $repo: String!, $cursor: String) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    issues(first: 20, after: $cursor, states: [OPEN], orderBy: { field: CREATED_AT, direction: DESC }) {
+      nodes {
+        number
+        title
+        body
+        createdAt
+        comments(first: 100) {
+          totalCount
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            databaseId
+            updatedAt
+            body
+            author { __typename login }
+          }
+        }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
