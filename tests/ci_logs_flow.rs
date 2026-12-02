@@ -325,13 +325,21 @@ mod unix_ci_logs_tests {
     async fn keeps_head_lines_on_the_single_job_path() {
         let mut input = job_input();
         input.head_lines = Some(1);
-        let script = with_job_log(&script_with_run(&failed_run(), &[]), &[1100], &job_log());
+        input.log_line_limit = Some(1000);
+        let long_log = format!("{}\n{}", job_log(), "filler\n".repeat(1000));
+        let script = with_job_log(&script_with_run(&failed_run(), &[]), &[1100], &long_log);
         let (dir, gh_path) = write_mock_gh(&script);
         let result = ci_logs_with_gh(input, &gh_path).await;
         cleanup(dir);
         let result = result.expect("ci logs succeeds");
         let head = &result["log"]["evidence"]["head"];
         assert_eq!(head["startLine"], 1);
+        assert!(
+            result["log"]["evidence"]["omittedLogLines"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         assert_eq!(head["endLine"], 1);
         assert_eq!(head["hasMore"], true);
         assert!(
@@ -347,7 +355,13 @@ mod unix_ci_logs_tests {
         let mut input = run_input();
         input.workflow_run_id = Some("900/1".into());
         let attempt_page = page(vec![run_job(1300, "E2E Karate / Local", "failure", 1)], 1);
+        let historical_run =
+            json!({"id": 900, "run_attempt": 1, "status": "completed", "conclusion": "cancelled"});
         let mut script = script_with_run(&failed_run(), &[]);
+        script.push_str(&format!(
+            "elif printf '%s' \"$*\" | grep -q 'runs/900/attempts/1$'; then\n  printf '%s\\n' '{}'\n",
+            escaped(&historical_run.to_string())
+        ));
         script.push_str(&format!(
             "elif printf '%s' \"$*\" | grep -q 'runs/900/attempts/1/jobs'; then\n  printf '%s\\n' '{}'\n",
             escaped(&attempt_page)
@@ -358,6 +372,7 @@ mod unix_ci_logs_tests {
         cleanup(dir);
         let result = result.expect("ci logs succeeds");
         assert_eq!(result["run"]["runAttempt"], 1);
+        assert_eq!(result["run"]["conclusion"], "cancelled");
         let jobs = result["jobs"].as_array().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["jobId"], 1300);
@@ -367,8 +382,8 @@ mod unix_ci_logs_tests {
     async fn single_job_run_attempt_resolves_the_same_named_job() {
         let mut input = job_input();
         input.run_attempt = Some(1);
-        let own = run_job(2200, "E2E Karate / Local", "failure", 2);
-        let attempt_jobs = page(vec![run_job(1300, "E2E Karate / Local", "failure", 1)], 1);
+        let own = run_job(1100, "E2E Karate / Local", "failure", 2);
+        let attempt_jobs = page(vec![run_job(1300, "E2E Karate / Local", "success", 1)], 1);
         let mut script = script_with_run(&failed_run(), &[]);
         script.push_str(&format!(
             "elif printf '%s' \"$*\" | grep -q 'actions/jobs/1100$'; then\n  printf '%s\\n' '{}'\n",
@@ -384,8 +399,39 @@ mod unix_ci_logs_tests {
         cleanup(dir);
         let result = result.expect("ci logs succeeds");
         assert_eq!(result["log"]["jobId"], 1300);
+        assert_eq!(result["job"]["jobId"], 1300);
+        assert_eq!(result["job"]["conclusion"], "success");
+        assert_eq!(result["log"]["conclusion"], "success");
         assert_eq!(result["log"]["resolvedFromAttempt"], true);
         assert_eq!(result["log"]["runAttempt"], 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_ambiguous_jobs_in_requested_attempt() {
+        let own = run_job(1100, "test", "failure", 2);
+        let matching = run_job(1300, "test", "success", 1);
+        for (jobs, reason) in [
+            (vec![], "was not found"),
+            (
+                vec![matching.clone(), matching.clone()],
+                "Cannot uniquely resolve",
+            ),
+        ] {
+            let count = i64::try_from(jobs.len()).unwrap();
+            let attempt_page = page(jobs, count);
+            let mut script = script_with_run(&failed_run(), &[]);
+            script.push_str(&format!(
+                "elif printf '%s' \"$*\" | grep -q 'actions/jobs/1100$'; then\n  printf '%s\\n' '{}'\nelif printf '%s' \"$*\" | grep -q 'runs/900/attempts/1/jobs'; then\n  printf '%s\\n' '{}'\n",
+                escaped(&own.to_string()), escaped(&attempt_page)
+            ));
+            let script = with_job_log(&script, &[1100, 1300], &job_log());
+            let (dir, gh_path) = write_mock_gh(&script);
+            let mut input = job_input();
+            input.run_attempt = Some(1);
+            let error = ci_logs_with_gh(input, &gh_path).await.unwrap_err();
+            cleanup(dir);
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -407,6 +453,8 @@ mod unix_ci_logs_tests {
         let mut input = run_input();
         input.workflow_run_id = Some("900/2".into());
         assert!(input.validate("github.com").is_ok());
+        input.workflow_run_id = Some("900/0".into());
+        assert!(input.validate("github.com").is_err());
         input.workflow_run_id = Some("900/".into());
         assert!(input.validate("github.com").is_err());
         input.workflow_run_id = Some("abc".into());

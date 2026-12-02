@@ -97,7 +97,7 @@ impl EvidenceOptions {
     }
 }
 
-fn validate_patterns(patterns: &[String]) -> Result<(), String> {
+pub(crate) fn validate_patterns(patterns: &[String]) -> Result<(), String> {
     if patterns.is_empty() || patterns.len() > 10 {
         return Err("Supply between 1 and 10 error_patterns.".into());
     }
@@ -465,24 +465,25 @@ pub(crate) fn extract_log_evidence_with(text: &str, options: &EvidenceOptions) -
         "exceptions": exception_blocks(&lines, omitted),
     });
     if options.head_lines > 0 {
-        evidence["head"] = json!(head_lines(&lines, omitted, options.head_lines));
+        evidence["head"] = json!(head_lines(text, options.head_lines));
     }
     evidence
 }
 
 /// Keep the first `limit` log lines with original line numbers for the
 /// single job path, so a caller can read a job's setup section on demand.
-fn head_lines(lines: &[&str], omitted: usize, limit: usize) -> Value {
+fn head_lines(text: &str, limit: usize) -> Value {
+    let mut lines = text.lines();
     let kept: Vec<String> = lines
-        .iter()
+        .by_ref()
         .take(limit)
         .map(|line| log_body(line).to_owned())
         .collect();
     let kept_count = kept.len();
     json!({
-        "startLine": omitted + 1,
-        "endLine": omitted + kept_count,
-        "hasMore": kept_count == limit && lines.len() > limit,
+        "startLine": usize::from(kept_count > 0),
+        "endLine": kept_count,
+        "hasMore": lines.next().is_some(),
         "text": kept,
     })
 }

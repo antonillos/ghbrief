@@ -70,6 +70,9 @@ enum CiLogsTarget {
 impl CiLogsInput {
     pub fn validate(&self, host: &str) -> Result<(), String> {
         validate_repo_target(&self.owner, &self.repo, host)?;
+        if let Some(patterns) = &self.error_patterns {
+            crate::ci::validate_patterns(patterns)?;
+        }
         let target = self.target()?;
         self.validate_options(target)
     }
@@ -78,7 +81,8 @@ impl CiLogsInput {
     fn target(&self) -> Result<CiLogsTarget, String> {
         match (&self.workflow_run_id, self.job_id) {
             (Some(spec), None) => parse_run_spec(spec),
-            (None, Some(job_id)) => Ok(CiLogsTarget::Job(job_id)),
+            (None, Some(job_id)) if job_id > 0 => Ok(CiLogsTarget::Job(job_id)),
+            (None, Some(_)) => Err("Supply a positive job_id.".into()),
             _ => Err("Supply exactly one of workflow_run_id or job_id.".into()),
         }
     }
@@ -156,6 +160,7 @@ fn parse_run_spec(spec: &str) -> Result<CiLogsTarget, String> {
     if run_id <= 0 {
         return Err(message.into());
     }
+    validate_run_attempt(attempt)?;
     Ok(CiLogsTarget::Run { run_id, attempt })
 }
 
@@ -223,9 +228,7 @@ async fn run_digest(
     run_id: i64,
     attempt: Option<u32>,
 ) -> Result<Value, String> {
-    let run = fetch_workflow_run(gh_bin, host, &input.owner, &input.repo, run_id).await?;
-    let recorded_attempt = run["run_attempt"].as_u64().map(|a| a as u32);
-    resolve_run_attempt(recorded_attempt, attempt)?;
+    let run = fetch_workflow_run(gh_bin, host, &input.owner, &input.repo, run_id, attempt).await?;
     let listing = list_run_jobs(gh_bin, host, &input.owner, &input.repo, run_id, attempt).await?;
     let fetched_jobs = listing["jobs"].as_array().map_or(0, Vec::len);
     let (selected, failing_count) = select_digest_jobs(
@@ -239,7 +242,7 @@ async fn run_digest(
         host,
         login,
         run: &run,
-        requested_attempt: resolve_digest_attempt(recorded_attempt, attempt),
+        requested_attempt: attempt,
         listing: &listing,
         fetched_jobs,
         entries,
@@ -339,18 +342,16 @@ async fn job_evidence(
     job_id: i64,
 ) -> Result<Value, String> {
     let job = fetch_action_job(gh_bin, host, &input.owner, &input.repo, job_id).await?;
-    let own_attempt = job["run_attempt"].as_u64().map(|attempt| attempt as u32);
-    let (log_job_id, log_attempt, resolved) = resolve_log_job(
+    let (job, resolved) = resolve_log_job(
         gh_bin,
         host,
         &input.owner,
         &input.repo,
-        &job,
-        job_id,
+        job,
         input.run_attempt,
     )
     .await?;
-    let options = job_options(input);
+    let log_job_id = job["id"].as_i64().ok_or("Missing workflow job id.")?;
     let mut entry = job_log_entry_with(
         gh_bin,
         host,
@@ -358,22 +359,19 @@ async fn job_evidence(
         &input.repo,
         &job,
         log_job_id,
-        &options,
+        &job_options(input),
     )
     .await;
     entry["conclusion"] = job["conclusion"].clone();
     entry["logExpiresAt"] = job["logExpiresAt"].clone();
-    if requested_other_attempt(input.run_attempt, own_attempt) {
-        entry["runAttempt"] = json!(log_attempt);
-        if resolved {
-            entry["resolvedFromAttempt"] = json!(true);
-        }
+    if resolved {
+        entry["resolvedFromAttempt"] = json!(true);
     }
     Ok(json!({
         "accessPath": "singleJob",
         "host": host,
         "viewer": login,
-        "job": job_view(&job, log_attempt),
+        "job": job_view(&job),
         "log": entry,
     }))
 }
@@ -388,65 +386,45 @@ fn job_options(input: &CiLogsInput) -> EvidenceOptions {
     }
 }
 
-/// True when the caller asked for another attempt than the job's own.
-fn requested_other_attempt(requested: Option<u32>, own: Option<u32>) -> bool {
-    requested.is_some_and(|attempt| own != Some(attempt))
-}
-
-/// Choose which job supplies the log: the record's own job by default, or
-/// the same-named job of the requested run attempt otherwise.
 async fn resolve_log_job(
     gh_bin: &Path,
     host: &str,
     owner: &str,
     repo: &str,
-    job: &Value,
-    job_id: i64,
+    job: Value,
     requested: Option<u32>,
-) -> Result<(i64, Option<u32>, bool), String> {
-    let own_attempt = job["run_attempt"].as_u64().map(|attempt| attempt as u32);
-    let Some(requested) = requested else {
-        return Ok((job_id, own_attempt, false));
+) -> Result<(Value, bool), String> {
+    let Some(attempt) = requested else {
+        return Ok((job, false));
     };
-    if own_attempt == Some(requested) {
-        return Ok((job_id, own_attempt, false));
+    if job["run_attempt"].as_u64() == Some(u64::from(attempt)) {
+        return Ok((job, false));
     }
-    let run_id = job["run_id"].as_i64().ok_or_else(|| {
-        "Cannot resolve run_attempt: the job record has no workflow run id.".to_owned()
-    })?;
-    job_id_for_attempt(gh_bin, host, owner, repo, run_id, job, requested)
-        .await?
-        .map_or_else(
-            || Ok((job_id, own_attempt, false)),
-            |resolved| Ok((resolved, Some(requested), true)),
-        )
+    let run_id = job["run_id"]
+        .as_i64()
+        .ok_or("Cannot resolve run_attempt: missing workflow run id.")?;
+    let listing = list_run_jobs(gh_bin, host, owner, repo, run_id, Some(attempt)).await?;
+    let mut resolved = matching_attempt_job(&listing, &job)?;
+    resolved["run_attempt"] = json!(attempt);
+    Ok((resolved, true))
 }
 
-/// Find the same-named job of a specific run attempt via
-/// `GET .../runs/{id}/attempts/{attempt}/jobs`.
-async fn job_id_for_attempt(
-    gh_bin: &Path,
-    host: &str,
-    owner: &str,
-    repo: &str,
-    run_id: i64,
-    job: &Value,
-    attempt: u32,
-) -> Result<Option<i64>, String> {
-    let name = job["name"].as_str().unwrap_or_default();
-    let args = [
-        "api".to_owned(),
-        "--hostname".to_owned(),
-        host.to_owned(),
-        format!("repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"),
-    ];
-    let listing: Value = run_gh(gh_bin, &args, "listing the requested run attempt jobs").await?;
-    Ok(listing["jobs"]
+fn matching_attempt_job(listing: &Value, original: &Value) -> Result<Value, String> {
+    let name = original["name"]
+        .as_str()
+        .ok_or("Cannot resolve run_attempt: missing job name.")?;
+    let mut matches = listing["jobs"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|candidate| candidate["name"].as_str() == Some(name))
-        .and_then(|candidate| candidate["id"].as_i64()))
+        .filter(|candidate| candidate["name"].as_str() == Some(name));
+    let candidate = matches
+        .next()
+        .ok_or("Job was not found in the requested run attempt.")?;
+    if matches.next().is_some() || listing["jobsHaveMore"] == true {
+        return Err("Cannot uniquely resolve the job in the requested run attempt.".into());
+    }
+    Ok(candidate.clone())
 }
 
 /// REST `GET /repos/{o}/{r}/actions/runs/{id}` (latest attempt).
@@ -456,12 +434,17 @@ async fn fetch_workflow_run(
     owner: &str,
     repo: &str,
     run_id: i64,
+    attempt: Option<u32>,
 ) -> Result<Value, String> {
+    let mut endpoint = format!("repos/{owner}/{repo}/actions/runs/{run_id}");
+    if let Some(attempt) = attempt {
+        endpoint.push_str(&format!("/attempts/{attempt}"));
+    }
     let args = [
         "api".to_owned(),
         "--hostname".to_owned(),
         host.to_owned(),
-        format!("repos/{owner}/{repo}/actions/runs/{run_id}"),
+        endpoint,
     ];
     let run: Value = run_gh(gh_bin, &args, "reading the workflow run").await?;
     if run["id"].as_i64().is_none() {
@@ -470,25 +453,6 @@ async fn fetch_workflow_run(
         ));
     }
     Ok(run)
-}
-
-/// The attempt the digest covers: the requested one or the run record's
-/// own latest attempt.
-fn resolve_digest_attempt(recorded: Option<u32>, requested: Option<u32>) -> Option<u32> {
-    requested.or(recorded)
-}
-
-/// Reject a requested attempt beyond the run record's latest attempt; an
-/// earlier attempt's jobs are read from the attempt's own jobs endpoint.
-fn resolve_run_attempt(recorded: Option<u32>, requested: Option<u32>) -> Result<(), String> {
-    let latest = recorded.unwrap_or_default();
-    if requested.is_some_and(|attempt| attempt > latest) {
-        return Err(format!(
-            "Run attempt {} was requested but the run record reports attempt {latest}.",
-            requested.map_or_else(String::new, |value| value.to_string())
-        ));
-    }
-    Ok(())
 }
 
 /// REST `GET /repos/{o}/{r}/actions/jobs/{id}`.
@@ -515,15 +479,12 @@ async fn fetch_action_job(
 }
 
 /// Compact job metadata of the single job reply.
-fn job_view(job: &Value, run_attempt: Option<u32>) -> Value {
+fn job_view(job: &Value) -> Value {
     json!({
         "jobId": job["id"],
         "jobName": job["name"],
         "runId": job["run_id"],
-        "runAttempt": run_attempt.map_or_else(
-            || job["run_attempt"].clone(),
-            |attempt| json!(attempt),
-        ),
+        "runAttempt": job["run_attempt"],
         "status": job["status"],
         "conclusion": job["conclusion"],
         "startedAt": job["started_at"],
