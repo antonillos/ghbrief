@@ -200,7 +200,9 @@ mod unix_cli_tests {
         let auth = json!({
             "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
         });
-        let gql = sample_graphql_fixture();
+        let base_tip = "3333333333333333333333333333333333333333";
+        let mut gql = sample_graphql_fixture();
+        gql["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] = json!(base_tip);
         let files = sample_files_fixture();
         let cmp = json!({
             "aheadBy": 2,
@@ -212,7 +214,7 @@ mod unix_cli_tests {
         let revision = json!({ "head": { "sha": HEAD_SHA }, "base": { "sha": BASE_SHA } });
 
         let script = format!(
-            "case \"$*\" in\n  *\"auth status\"*) printf '%s\\n' '{auth}' ;;\n  *\"graphql\"*) printf '%s\\n' '{gql}' ;;\n  *\"v3.diff\"*) printf '%s' '{diff}' ;;\n  *\"files?per_page=100\"*) printf '%s\\n' '{files}' ;;\n  *\"pulls/\"[0-9]*) printf '%s\\n' '{revision}' ;;\n  *) printf '%s\\n' '{cmp}' ;;\nesac"
+            "case \"$*\" in\n  *\"auth status\"*) printf '%s\\n' '{auth}' ;;\n  *\"graphql\"*) printf '%s\\n' '{gql}' ;;\n  *\"v3.diff\"*) printf '%s' '{diff}' ;;\n  *\"files?per_page=100\"*) printf '%s\\n' '{files}' ;;\n  *\"pulls/\"[0-9]*) printf '%s\\n' '{revision}' ;;\n  *\"compare/{base_tip}...{HEAD_SHA}?\"*) printf '%s\\n' '{cmp}' ;;\n  *) exit 1 ;;\nesac"
         );
 
         let (dir, gh_path) = write_mock_gh(&script);
@@ -265,8 +267,12 @@ mod unix_cli_tests {
         let full = json!(vec![json!({"filename": "z.txt"}); 100]);
         let fourth = json!(vec![json!({"filename": "a.txt"}); 100]);
         let last = json!(vec![json!({"filename": "b.txt"}); 50]);
-        for head in [HEAD_SHA, BASE_SHA] {
-            let revision = json!({"head": {"sha": head}, "base": {"sha": BASE_SHA}});
+        for (head, base) in [
+            (HEAD_SHA, BASE_SHA),
+            (BASE_SHA, BASE_SHA),
+            (HEAD_SHA, HEAD_SHA),
+        ] {
+            let revision = json!({"head": {"sha": head}, "base": {"sha": base}});
             let script = format!(
                 "case \"$*\" in\n *\"auth status\"*) printf '%s\\n' '{auth}' ;;\n *\"graphql\"*) printf '%s\\n' '{gql}' ;;\n *\"v3.diff\"*) printf '' ;;\n *\"&page=4\") printf '%s\\n' '{fourth}' ;;\n *\"&page=5\") printf '%s\\n' '{last}' ;;\n *\"files?per_page=100\"*) printf '%s\\n' '{full}' ;;\n *\"pulls/7\") printf '%s\\n' '{revision}' ;;\n *) printf '{{}}' ;;\nesac"
             );
@@ -275,7 +281,7 @@ mod unix_cli_tests {
             input.expected_head_sha = Some(HEAD_SHA.into());
             let result = review_bundle_with_gh(input, &gh_path).await;
             let _ = fs::remove_dir_all(dir);
-            if head == HEAD_SHA {
+            if head == HEAD_SHA && base == BASE_SHA {
                 let bundle = result.unwrap();
                 let files = &bundle["pullRequest"]["changedFiles"];
                 assert_eq!(files["nodes"][0]["filename"], "a.txt");

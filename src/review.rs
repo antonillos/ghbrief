@@ -133,9 +133,7 @@ async fn add_initial_extras(
         let args = ["api", "--hostname", host, &endpoint];
         let current: Value =
             run_gh(gh_bin, &args, "verifying PR revision after reading changes").await?;
-        let expected_base = base
-            .as_str()
-            .or_else(|| pull.get("baseRefOid").and_then(Value::as_str));
+        let expected_base = pull.get("baseRefOid").and_then(Value::as_str);
         if current["head"]["sha"].as_str() != pull["headRefOid"].as_str()
             || current["base"]["sha"].as_str() != expected_base
         {
