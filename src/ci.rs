@@ -12,21 +12,22 @@ use crate::gh::{
 const QUERY: &str = include_str!("ci.graphql");
 
 /// Byte budget per extracted block so replies stay compact on long logs.
-const BLOCK_LIMIT: usize = 12000;
+pub(crate) const BLOCK_LIMIT: usize = 12000;
 /// Log lines kept around each matched error signature.
-const ERROR_CONTEXT_LINES: usize = 2;
+pub(crate) const ERROR_CONTEXT_LINES: usize = 2;
 /// Maximum error matches reported per failing job.
-const ERROR_MATCH_LIMIT: usize = 10;
+pub(crate) const ERROR_MATCH_LIMIT: usize = 10;
 /// Maximum exception message blocks reported per failing job.
-const EXCEPTION_BLOCK_LIMIT: usize = 6;
+pub(crate) const EXCEPTION_BLOCK_LIMIT: usize = 6;
 /// Maximum attempts kept per failing job name, most recent first.
 const MAX_ATTEMPTS: u32 = 10;
 /// Attempt count used when the caller omits `attempts`.
 const DEFAULT_ATTEMPTS: u32 = 3;
 /// Defensive reading cap for one job log.
-const LOG_LINE_LIMIT: usize = 40_000;
+pub(crate) const LOG_LINE_LIMIT: usize = 40_000;
 /// Conclusions treated as failures for the job's latest attempt.
-const FAILING_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED"];
+pub(crate) const FAILING_CONCLUSIONS: &[&str] =
+    &["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED"];
 
 /// Default substring filters applied to log lines without their timestamp.
 const DEFAULT_PATTERNS: &[&str] = &[
@@ -71,6 +72,28 @@ impl CiFailuresInput {
             validate_patterns(patterns)?;
         }
         Ok(())
+    }
+}
+
+/// Extraction parameters shared by every CI access path: the pull request
+/// tool uses only `patterns`, while the run and job tools raise `line_cap`,
+/// `context_lines` or `head_lines`. The defaults equal the extraction
+/// constants, so pull request evidence is byte-for-byte unchanged.
+pub(crate) struct EvidenceOptions {
+    pub(crate) patterns: Option<Vec<String>>,
+    pub(crate) line_cap: usize,
+    pub(crate) context_lines: usize,
+    pub(crate) head_lines: usize,
+}
+
+impl EvidenceOptions {
+    pub(crate) fn with_patterns(patterns: Option<Vec<String>>) -> Self {
+        Self {
+            patterns,
+            line_cap: LOG_LINE_LIMIT,
+            context_lines: ERROR_CONTEXT_LINES,
+            head_lines: 0,
+        }
     }
 }
 
@@ -307,23 +330,48 @@ async fn job_log_entry(
     job_id: i64,
     patterns: &Option<Vec<String>>,
 ) -> Value {
-    let args = log_args(host, owner, repo, job_id);
-    let direct = run_gh_text(gh_bin, &args, "downloading the failing job log").await;
-    let (availability, evidence, resolved_run) = match direct {
-        Ok(text) => ("available", extract_log_evidence(&text, patterns), None),
-        Err(message) => match fallback_run_log(gh_bin, host, owner, repo, job).await {
-            Some((run_id, text)) => (
+    job_log_entry_with(
+        gh_bin,
+        host,
+        owner,
+        repo,
+        job,
+        job_id,
+        &EvidenceOptions::with_patterns(patterns.clone()),
+    )
+    .await
+}
+
+/// Variant of `job_log_entry` for access paths that tune the extraction
+/// limits; the caller projects the job's own fields when it needs them.
+pub(crate) async fn job_log_entry_with(
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    job: &Value,
+    job_id: i64,
+    options: &EvidenceOptions,
+) -> Value {
+    let (availability, evidence, resolved_run) =
+        match fetch_job_log(gh_bin, host, owner, repo, job, job_id).await {
+            JobLogText::Direct(text) => {
+                ("available", extract_log_evidence_with(&text, options), None)
+            }
+            JobLogText::Resolved { run_id, text } => (
                 "available",
-                extract_log_evidence(&text, patterns),
+                extract_log_evidence_with(&text, options),
                 Some(run_id),
             ),
-            None => ("unavailable", json!({ "error": message }), None),
-        },
-    };
+            JobLogText::Unavailable(message) => ("unavailable", json!({ "error": message }), None),
+        };
     let mut entry = json!({
         "jobId": job_id,
         "jobName": job["name"],
-        "runAttempt": job["runAttempt"],
+        "runAttempt": job
+            .get("runAttempt")
+            .filter(|value| !value.is_null())
+            .map_or_else(|| job["run_attempt"].clone(), Value::to_owned),
         "logAvailability": availability,
         "evidence": evidence,
     });
@@ -331,6 +379,34 @@ async fn job_log_entry(
         entry["resolvedFromDetailsUrl"] = json!(run_id);
     }
     entry
+}
+
+/// The log text obtained for one job, either directly or through the
+/// details-URL fallback for aggregate checks without their own log.
+enum JobLogText {
+    Direct(String),
+    Resolved { run_id: i64, text: String },
+    Unavailable(String),
+}
+
+/// Download one job's log, falling back to the underlying run's first
+/// failing job when the check is an aggregate without its own log.
+async fn fetch_job_log(
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    job: &Value,
+    job_id: i64,
+) -> JobLogText {
+    let args = log_args(host, owner, repo, job_id);
+    match run_gh_text(gh_bin, &args, "downloading the failing job log").await {
+        Ok(text) => JobLogText::Direct(text),
+        Err(message) => match fallback_run_log(gh_bin, host, owner, repo, job).await {
+            Some((run_id, text)) => JobLogText::Resolved { run_id, text },
+            None => JobLogText::Unavailable(message),
+        },
+    }
 }
 
 /// When the failing check is an aggregate without its own log, its details
@@ -376,15 +452,38 @@ fn log_args(host: &str, owner: &str, repo: &str, job_id: i64) -> Vec<String> {
     ]
 }
 
-fn extract_log_evidence(text: &str, patterns: &Option<Vec<String>>) -> Value {
-    let omitted = text.lines().count().saturating_sub(LOG_LINE_LIMIT);
+/// Variant of `extract_log_evidence` for access paths that tune the line
+/// cap, context width or head section.
+pub(crate) fn extract_log_evidence_with(text: &str, options: &EvidenceOptions) -> Value {
+    let omitted = text.lines().count().saturating_sub(options.line_cap);
     let lines: Vec<&str> = text.lines().skip(omitted).collect();
-    json!({
+    let mut evidence = json!({
         "omittedLogLines": omitted,
         "summary": test_summary(&lines, omitted),
         "failureBlock": delimited_failure_block(&lines, omitted),
-        "errorMatches": error_matches(&lines, active_patterns(patterns), omitted),
+        "errorMatches": error_matches(&lines, active_patterns(&options.patterns), omitted, options.context_lines),
         "exceptions": exception_blocks(&lines, omitted),
+    });
+    if options.head_lines > 0 {
+        evidence["head"] = json!(head_lines(&lines, omitted, options.head_lines));
+    }
+    evidence
+}
+
+/// Keep the first `limit` log lines with original line numbers for the
+/// single job path, so a caller can read a job's setup section on demand.
+fn head_lines(lines: &[&str], omitted: usize, limit: usize) -> Value {
+    let kept: Vec<String> = lines
+        .iter()
+        .take(limit)
+        .map(|line| log_body(line).to_owned())
+        .collect();
+    let kept_count = kept.len();
+    json!({
+        "startLine": omitted + 1,
+        "endLine": omitted + kept_count,
+        "hasMore": kept_count == limit && lines.len() > limit,
+        "text": kept,
     })
 }
 
@@ -460,7 +559,7 @@ fn clipped_block(lines: &[String]) -> String {
 
 /// Report up to `ERROR_MATCH_LIMIT` matches for the active filters, each with
 /// body, line number and a few context lines around the signature.
-fn error_matches(lines: &[&str], patterns: Vec<String>, omitted: usize) -> Value {
+fn error_matches(lines: &[&str], patterns: Vec<String>, omitted: usize, context: usize) -> Value {
     let mut matches = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         if matches.len() >= ERROR_MATCH_LIMIT {
@@ -471,7 +570,7 @@ fn error_matches(lines: &[&str], patterns: Vec<String>, omitted: usize) -> Value
                 "lineNumber": omitted + index + 1,
                 "matched": matched,
                 "text": log_body(line),
-                "context": context_around(lines, index),
+                "context": context_around(lines, index, context),
             }));
         }
     }
@@ -485,9 +584,9 @@ fn matched_pattern(body: &str, patterns: &[String]) -> Option<String> {
         .cloned()
 }
 
-fn context_around(lines: &[&str], index: usize) -> Vec<String> {
-    let start = index.saturating_sub(ERROR_CONTEXT_LINES);
-    let end = (index + ERROR_CONTEXT_LINES).min(lines.len().saturating_sub(1));
+fn context_around(lines: &[&str], index: usize, context: usize) -> Vec<String> {
+    let start = index.saturating_sub(context);
+    let end = (index + context).min(lines.len().saturating_sub(1));
     lines[start..=end]
         .iter()
         .map(|line| log_body(line).to_owned())

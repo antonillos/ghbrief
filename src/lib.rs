@@ -1,5 +1,6 @@
 pub mod board;
 pub mod ci;
+pub mod ci_logs;
 pub mod dispatch;
 pub mod gh;
 pub mod reconcile;
@@ -10,6 +11,7 @@ pub mod triage;
 
 use board::{BoardScanInput, board_scan};
 use ci::{CiFailuresInput, ci_failures};
+use ci_logs::{CiLogsInput, ci_logs};
 use dispatch::{DispatchScanInput, dispatch_scan};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
@@ -121,6 +123,18 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(ci_failures(input).await)
+    }
+
+    #[tool(
+        description = "Read compact CI log evidence for a workflow run's failed jobs or a single job: final test summary, delimited failure block and error signature matches with context.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn ci_logs(&self, Parameters(input): Parameters<CiLogsInput>) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(ci_logs(input).await)
     }
 
     #[tool(

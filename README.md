@@ -4,7 +4,7 @@ A local Rust MCP server for compact GitHub pull request review, dispatch, issue 
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`, or `board_scan` with `{"org":"octocat","number":1972,"repository":"example"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form.
+Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`, or `board_scan` with `{"org":"octocat","number":1972,"repository":"example"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form. `ci_failures` stays pull-request-scoped; call `ci_logs` with a workflow run id or a job id for runs that are not tied to a PR (push, scheduled, workflow_dispatch).
 
 ## `pr_review_bundle`
 
@@ -68,7 +68,7 @@ Idempotently reconciles review-status reactions and superseded verdict comment v
 
 ## `ci_failures`
 
-Replaces the check-run hunting and full tail dumps of failed CI jobs with one call. Groups head-commit checks, selects jobs whose latest attempt failed (including completed suites whose aggregated check carries the suite `FAILURE`), and downloads only those jobs' logs, extracting evidence inside the binary (never the full log into the chat):
+Pull request scoped. Replaces the check-run hunting and full tail dumps of failed CI jobs with one call. Groups head-commit checks, selects jobs whose latest attempt failed (including completed suites whose aggregated check carries the suite `FAILURE`), and downloads only those jobs' logs, extracting evidence inside the binary (never the full log into the chat):
 
 - **`failingJobs`:** check runs grouped by source and job name, newest attempts first (`attempts`, default 3). The source is the workflow when available, with the check suite or integration as fallbacks. Each run includes `conclusion`, `status`, `completedAt`, `workflowRunId`, `runAttempt`, and `suiteConclusion`.
 - **`summary`:** the last `features:`/`scenarios:` pair of the log (Karate, Surefire and similar runners), trimmed of Actions timestamps.
@@ -78,6 +78,15 @@ Replaces the check-run hunting and full tail dumps of failed CI jobs with one ca
 - **`logAvailability`:** `"available"` or `"unavailable"` per job; aggregated checks without their own log report `unavailable` with the error reason.
 - **`hasMoreSuites`** and **`hasMoreCheckRuns`** indicate when results cover only the first 50 suites or the first 50 checks of a returned suite.
 - **`omittedLogLines`:** count of earlier log lines omitted when extracting evidence from the final 40,000 lines. Evidence keeps original line numbers.
+
+## `ci_logs`
+
+Same extracted evidence shape as `ci_failures` (summary, failureBlock, errorMatches, exceptions, omittedLogLines — same 12 KB block, 10 matches, 6 exceptions, 40,000-line cap defaults), for any workflow run or job, including push, scheduled and workflow_dispatch runs with no pull request. Supply `owner`, `repo`, and exactly one of:
+
+- **`workflow_run_id`:** a run id, optionally `run_id/attempt` to read a specific attempt (an earlier attempt reads `/runs/{id}/attempts/{n}/jobs`; an attempt beyond the run record's latest is rejected with a structured error). The run digest resolves the run (`GET /actions/runs/{id}`), lists its jobs across up to 3 pages of 100, and extracts evidence for every failed job — grouped by job name, newest attempt first, capped at 10 attempts. With `include_successful_jobs: true` the digest also extracts one entry per non-failed job. The reply carries `run` metadata (`id`, `name`, `event`, `headBranch`, `headSha`, `status`, `conclusion`, `runAttempt`, `htmlUrl`), per-job entries (`jobId`, `jobName`, `runAttempt`, `conclusion`, `logExpiresAt`, `logAvailability`, `evidence`, plus `resolvedFromDetailsUrl` when an aggregate check resolved through its details URL) and `counts` distinguishing `totalJobsRecorded` (API record count) from `jobsFetched` (pages read) with `jobsHaveMore`, `failingJobs`, `jobsSelected`, `evidencedJobs` and `logsUnavailable` (records kept as `unavailable` entries — never silently dropped).
+- **`job_id`:** a single job. The reply carries `job` metadata (`jobId`, `jobName`, `runId`, `runAttempt`, `status`, `conclusion`, `startedAt`, `completedAt`, `htmlUrl`) and `log` with `logAvailability`, `conclusion`, `logExpiresAt` and `evidence`. `run_attempt` downloads that attempt's log instead, resolving the same-named job id there (`resolvedFromAttempt: true`); `head_lines` (1–2000) adds an evidence `head` section with the log's first lines and original line numbers.
+
+Optional on both paths: `error_patterns` (1–10 entries replacing the default set), `log_line_limit` (1000–40000, default 40000) and `error_context_lines` (0–10, default 2). A completed run with no failed jobs reports `message: "No failed jobs found in the workflow run."`; an in-progress run reports that it has not completed yet. When a job's log cannot be downloaded (expired, protected, permission error), the entry stays in `jobs` with `logAvailability: "unavailable"` and the `evidence.error` reason while the rest of the digest proceeds.
 
 ## `board_scan`
 
