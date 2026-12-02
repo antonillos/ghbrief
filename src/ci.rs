@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::gh::{
-    active_login, log_body, normalize_host, run_gh, run_gh_text, validate_repo_target,
+    active_login, clamp_utf8, log_body, normalize_host, run_gh, run_gh_text, validate_repo_target,
     verify_graphql_viewer,
 };
 
@@ -455,17 +455,7 @@ fn block_marker(line: &str) -> Option<String> {
 }
 
 fn clipped_block(lines: &[String]) -> String {
-    let mut text = lines.join("\n");
-    if text.len() > BLOCK_LIMIT {
-        let suffix = "\n... (truncated)";
-        let mut limit = BLOCK_LIMIT - suffix.len();
-        while !text.is_char_boundary(limit) {
-            limit -= 1;
-        }
-        text.truncate(limit);
-        text.push_str(suffix);
-    }
-    text
+    clamp_utf8(&lines.join("\n"), BLOCK_LIMIT, "\n... (truncated)")
 }
 
 /// Report up to `ERROR_MATCH_LIMIT` matches for the active filters, each with

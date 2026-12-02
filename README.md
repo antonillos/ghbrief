@@ -17,6 +17,8 @@ On the initial page, `pr_review_bundle` returns:
 - **`closingIssuesReferences`:** linked closing issues (`number`, `url`, `state`).
 - **`reviewThreads`:** unresolved inline review threads with thread metadata and up to 10 comments (`databaseId`, `url`, `author`, `body`, `createdAt`).
 - **`checks`:** head-commit rollup state with `SKIPPED` and `SUCCESS` contexts aggregated in `contexts.summary`, keeping failed or pending contexts expanded in `contexts.nodes`.
+- **`changedFiles`:** per-file list (`filename`, `status` (`modified`/`added`/`removed`/`renamed`), `additions`, `deletions`, `changes`) sorted by path, clamped to 200 entries with `filesHaveMore: true` plus `omittedFiles` when more exist.
+- **`diff`:** the unified diff compacted inside the binary, never streamed whole: patches up to 4 KB per file are included verbatim; larger files keep the first and last 15 patch lines with `bodyTruncated: true` and an `omittedLines` count; once the section reaches its overall byte budget, remaining files collapse to stats-only entries (`filename`, `totalLines`, `patchOmitted: true`). `diffTruncated` and `diffOmittedLines` summarize the whole section. On fetch failure the section reports `status: "unavailable"` with a `message` instead of failing the bundle. To read more of a truncated file, fetch that file's full patch separately (for example `gh api repos/<owner>/<repo>/pulls/<number>/files` per file).
 
 ### Pagination (`pr_review_bundle`)
 
@@ -25,7 +27,7 @@ Each paginated connection exposes `pageInfo`:
 - Forward sections (`reviewThreads`, `checks.contexts`, `closingIssuesReferences`): while `hasNextPage` is `true`, pass `endCursor` as `threads_cursor`, `checks_cursor`, or `issues_cursor`. Follow `threads_cursor` even when a page contains no unresolved threads.
 - Backward section (`viewerComments`): while `hasPreviousPage` is `true`, pass `startCursor` as `comments_cursor` to read older conversation comments.
 
-Always pass the original `headRefOid` as `expected_head_sha` with any continuation cursor. Continuation requests fetch only the requested section(s) plus `headRefOid` verification.
+Always pass the original `headRefOid` as `expected_head_sha` with any continuation cursor. Continuation requests fetch only the requested section(s) plus `headRefOid` verification; `changedFiles` and `diff` are returned only on the initial page.
 
 ## `pr_dispatch_scan`
 

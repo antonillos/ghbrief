@@ -269,3 +269,16 @@ fn map_spawn_error(error: &std::io::Error, operation: &str) -> String {
         )
     }
 }
+
+/// Clamp UTF-8 `text` to a byte budget minus the marker suffix, then append
+/// the marker. Shared by CI log evidence and PR diff compaction.
+pub fn clamp_utf8(text: &str, budget: usize, suffix: &str) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    let mut limit = budget.saturating_sub(suffix.len());
+    while !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    format!("{}{suffix}", &text[..limit])
+}

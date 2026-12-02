@@ -137,6 +137,29 @@ mod unix_cli_tests {
         })
     }
 
+    fn sample_files_fixture() -> Value {
+        json!([
+            {
+                "filename": "src/lib.rs",
+                "status": "modified",
+                "additions": 4,
+                "deletions": 1,
+                "changes": 5
+            },
+            {
+                "filename": "Cargo.toml",
+                "status": "added",
+                "additions": 12,
+                "deletions": 0,
+                "changes": 12
+            }
+        ])
+    }
+
+    fn sample_diff_fixture() -> &'static str {
+        "diff --git a/Cargo.toml b/Cargo.toml\nindex 111..222 100644\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,3 +1,5 @@\n [package]\n name = \"example\"\n+edition = \"2024\"\n+version = \"2.0.0\"\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 333..444 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,5 +10,8 @@\n context\n-old line\n+new line\n+another new line\n last\n"
+    }
+
     fn sample_graphql_fixture() -> Value {
         json!({
             "data": {
@@ -177,15 +200,17 @@ mod unix_cli_tests {
             "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
         });
         let gql = sample_graphql_fixture();
+        let files = sample_files_fixture();
         let cmp = json!({
             "aheadBy": 2,
             "behindBy": 0,
             "compareStatus": "ahead",
             "mergeBaseSha": BASE_SHA
         });
+        let diff = sample_diff_fixture();
 
         let script = format!(
-            "if [ \"$1\" = \"auth\" ]; then\n  printf '%s\\n' '{auth}'\nelif [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n  printf '%s\\n' '{gql}'\nelse\n  printf '%s\\n' '{cmp}'\nfi"
+            "case \"$*\" in\n  *\"auth status\"*) printf '%s\\n' '{auth}' ;;\n  *\"graphql\"*) printf '%s\\n' '{gql}' ;;\n  *\"v3.diff\"*) printf '%s' '{diff}' ;;\n  *\"files?per_page=100\"*) printf '%s\\n' '{files}' ;;\n  *) printf '%s\\n' '{cmp}' ;;\nesac"
         );
 
         let (dir, gh_path) = write_mock_gh(&script);
@@ -198,6 +223,23 @@ mod unix_cli_tests {
         let pr = &result["pullRequest"];
         assert_eq!(pr["branchComparison"]["compareStatus"], "ahead");
         assert_eq!(pr["branchComparison"]["behindBy"], 0);
+        assert_eq!(pr["changedFiles"]["status"], "available");
+        let files = pr["changedFiles"]["nodes"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["filename"], "Cargo.toml");
+        assert_eq!(files[0]["status"], "added");
+        assert_eq!(files[1]["filename"], "src/lib.rs");
+        assert_eq!(pr["diff"]["status"], "available");
+        assert_eq!(pr["diff"]["diffTruncated"], false);
+        let diff_files = pr["diff"]["files"].as_array().unwrap();
+        assert_eq!(diff_files.len(), 2);
+        assert_eq!(diff_files[0]["filename"], "Cargo.toml");
+        assert!(
+            diff_files[0]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+edition = \"2024\"")
+        );
         assert_eq!(pr["copilotReview"]["body"], "Newer review");
         assert_eq!(pr["checks"]["contexts"]["summary"]["SUCCESS"], 1);
         assert_eq!(

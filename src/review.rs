@@ -8,6 +8,7 @@ use crate::gh::{
     active_login, compare_commits, is_valid_full_sha, normalize_actor_login, normalize_host,
     run_gh, validate_optional_cursor, validate_repo_target, verify_graphql_viewer,
 };
+use crate::review_changes::{changed_files_section, diff_section};
 
 const QUERY: &str = include_str!("review.graphql");
 const MINIMIZED_BODY_LIMIT: usize = 500;
@@ -90,23 +91,50 @@ pub async fn review_bundle_with_gh(input: ReviewInput, gh_bin: &Path) -> Result<
 
     let response: Value = run_gh(gh_bin, &args, "reading PR review data").await?;
     let mut pull = extract_verified_pr(&response, &login, input.expected_head_sha.as_deref())?;
-    let base_sha = pull.remove("baseRef").unwrap_or(Value::Null)["target"]["oid"].clone();
     project_pr_sections(&mut pull, &login, initial_page)?;
 
     if initial_page {
-        let comparison = compare_commits(
+        add_initial_extras(
+            &mut pull,
             gh_bin,
             &host,
             &input.owner,
             &input.repo,
-            &base_sha,
-            &pull["headRefOid"],
+            input.number,
         )
         .await;
-        pull.insert("branchComparison".into(), comparison);
     }
 
     Ok(json!({ "host": host, "viewer": login, "pullRequest": pull }))
+}
+
+/// Attach the initial-page-only REST sections. Each one degrades to an
+/// unavailable state on its own failure instead of failing the bundle.
+async fn add_initial_extras(
+    pull: &mut Map<String, Value>,
+    gh_bin: &Path,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    number: i32,
+) {
+    let comparison = compare_commits(
+        gh_bin,
+        host,
+        owner,
+        repo,
+        &pull["baseRef"]["target"]["oid"],
+        &pull["headRefOid"],
+    )
+    .await;
+    pull.insert("branchComparison".into(), comparison);
+    pull.remove("baseRef");
+    let (files, diff) = tokio::join!(
+        changed_files_section(gh_bin, host, owner, repo, number),
+        diff_section(gh_bin, host, owner, repo, number),
+    );
+    pull.insert("changedFiles".into(), files);
+    pull.insert("diff".into(), diff);
 }
 
 fn build_graphql_args(input: &ReviewInput, host: &str, login: &str) -> Vec<String> {

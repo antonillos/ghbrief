@@ -4,6 +4,7 @@ pub mod dispatch;
 pub mod gh;
 pub mod reconcile;
 pub mod review;
+pub mod review_changes;
 pub mod scan;
 pub mod triage;
 
@@ -48,7 +49,7 @@ impl Ghbrief {
 #[tool_router(server_handler)]
 impl Ghbrief {
     #[tool(
-        description = "Read PR metadata, checks, linked issues and review threads. Each section exposes a cursor when more entries exist.",
+        description = "Read PR metadata, checks, linked issues and review threads, plus the changed-file list and a compacted unified diff on the initial page. Each section exposes a cursor when more entries exist.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn pr_review_bundle(

@@ -47,7 +47,13 @@ else
 fi
 
 if command -v opencode >/dev/null 2>&1; then
-  opencode mcp add --global ghbrief -- "$binary" || failed=1
+  if opencode mcp add --global ghbrief -- "$binary"; then
+    printf 'Registered ghbrief in the OpenCode global config (%s)\n' \
+      "$HOME/.config/opencode/opencode.json"
+  else
+    printf '%s\n' 'Failed to register ghbrief in the OpenCode global config.' >&2
+    failed=1
+  fi
 else
   printf '%s\n' 'OpenCode CLI not found. Skipping OpenCode registration.'
 fi
