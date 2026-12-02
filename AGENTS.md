@@ -10,6 +10,11 @@
 - Control CRAP (Change Risk Anti-Patterns, combining cyclomatic complexity $CC^2$ with uncovered branches): pair every non-trivial branching helper with direct automated tests so new or modified functions stay well below CRAP 15 (target < 8).
 - Keep production source under `src/` free of `#[cfg(test)]` modules; place unit and integration test suites in dedicated files under `tests/`.
 
+## GitHub review snapshots
+
+- When combining PR data from several API calls, pin reads to the same base and head SHAs where possible. If an endpoint reads the current PR by number, recheck both SHAs before returning the combined result.
+- Distinguish the API record count from the fetched count and the output limit. Cover page boundaries with mocked API calls. For diff projection, test repository-relative paths, Git-quoted paths, oversized lines, and the sum of emitted patch bytes.
+
 ## MCP tool results
 
 - Return every tool result as a JSON object in MCP `structuredContent`. Use `CallToolResult::structured` for successful results.

@@ -7,13 +7,13 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::gh::{clamp_utf8, run_gh, run_gh_text};
+use crate::gh::{run_gh, run_gh_text};
 
 /// Maximum file entries listed in the `changedFiles` section.
 pub const FILES_LIST_LIMIT: usize = 200;
 /// Maximum 100-entry pages fetched from the files endpoint, which caps at
-/// 300 entries GitHub-side.
-const FILE_PAGE_LIMIT: usize = 3;
+/// 3,000 entries GitHub-side.
+const FILE_PAGE_LIMIT: usize = 30;
 /// Byte budget under which a file patch is included verbatim in the diff.
 const PER_FILE_PATCH_BUDGET: usize = 4096;
 /// Byte budget for the compacted diff body; files beyond it become
@@ -23,8 +23,6 @@ const DIFF_TOTAL_BUDGET: usize = 60_000;
 const PATCH_EDGE_LINES: usize = 15;
 /// Filename used when a diff section carries no recognizable path.
 const UNKNOWN_FILE: &str = "unknown";
-/// Marker appended when a projected patch text hit the byte budget.
-const TRUNCATED_SUFFIX: &str = "\n... (truncated)";
 
 /// Changed-file list section: unavailable with a message on fetch failure.
 pub async fn changed_files_section(
@@ -33,9 +31,10 @@ pub async fn changed_files_section(
     owner: &str,
     repo: &str,
     number: i32,
+    total: Option<u64>,
 ) -> Value {
     match fetch_changed_files(gh_bin, host, owner, repo, number).await {
-        Ok(files) => project_changed_files(&files),
+        Ok(files) => project_changed_files_with_total(&files, total),
         Err(message) => json!({ "status": "unavailable", "message": message }),
     }
 }
@@ -65,7 +64,7 @@ pub async fn diff_section(
 }
 
 /// Collect the PR files endpoint pages, 100 entries per page, stopping after
-/// any short page or at GitHub's 300-entry cap through FILE_PAGE_LIMIT.
+/// any short page or at GitHub's 3,000-entry cap through FILE_PAGE_LIMIT.
 async fn fetch_changed_files(
     gh_bin: &Path,
     host: &str,
@@ -95,10 +94,14 @@ async fn fetch_changed_files(
 
 /// Sort file entries by path and clamp the list to FILES_LIST_LIMIT.
 pub fn project_changed_files(files: &[Value]) -> Value {
+    project_changed_files_with_total(files, None)
+}
+
+fn project_changed_files_with_total(files: &[Value], total: Option<u64>) -> Value {
     let mut ranked: Vec<&Value> = files.iter().collect();
     ranked.sort_by(|left, right| file_name(left).cmp(file_name(right)));
     let clamped = ranked.len().min(FILES_LIST_LIMIT);
-    let omitted = ranked.len() - clamped;
+    let omitted = total.unwrap_or(0).max(ranked.len() as u64) - clamped as u64;
     let nodes: Vec<Value> = ranked[..clamped]
         .iter()
         .map(|file| {
@@ -134,7 +137,10 @@ pub fn compact_diff(diff: &str) -> Value {
     for section in split_file_sections(diff) {
         let filename = patch_filename(section).unwrap_or_else(|| UNKNOWN_FILE.to_owned());
         let total_lines = section.lines().count();
-        if used_bytes >= DIFF_TOTAL_BUDGET {
+        let (entry, entry_bytes, entry_omitted, entry_truncated) =
+            project_patch(&filename, section, total_lines);
+        if entry_bytes > DIFF_TOTAL_BUDGET - used_bytes {
+            used_bytes = DIFF_TOTAL_BUDGET;
             omitted_lines += total_lines;
             truncated = true;
             files.push(json!({
@@ -145,8 +151,6 @@ pub fn compact_diff(diff: &str) -> Value {
             }));
             continue;
         }
-        let (entry, entry_bytes, entry_omitted, entry_truncated) =
-            project_patch(&filename, section, total_lines);
         used_bytes += entry_bytes;
         omitted_lines += entry_omitted;
         truncated = truncated || entry_truncated;
@@ -175,15 +179,16 @@ fn project_patch(filename: &str, section: &str, total_lines: usize) -> (Value, u
         return (entry, verbatim.len(), 0, false);
     }
     let lines: Vec<&str> = section.lines().collect();
-    let head_end = PATCH_EDGE_LINES.min(lines.len());
-    let tail_start = lines.len().saturating_sub(PATCH_EDGE_LINES).max(head_end);
+    let edge_budget = (PER_FILE_PATCH_BUDGET - 100) / 2;
+    let head_end = fitting_lines(lines.iter(), edge_budget);
+    let tail_count = fitting_lines(lines[head_end..].iter().rev(), edge_budget);
+    let tail_start = lines.len() - tail_count;
     let omitted = tail_start - head_end;
     let extract = format!(
         "{}\n... {omitted} of {total_lines} lines omitted ...\n{}",
         lines[..head_end].join("\n"),
         lines[tail_start..].join("\n"),
     );
-    let extract = clamp_utf8(&extract, PER_FILE_PATCH_BUDGET, TRUNCATED_SUFFIX);
     let entry = json!({
         "filename": filename,
         "totalLines": total_lines,
@@ -192,6 +197,19 @@ fn project_patch(filename: &str, section: &str, total_lines: usize) -> (Value, u
         "omittedLines": omitted,
     });
     (entry, extract.len(), omitted, true)
+}
+
+fn fitting_lines<'a>(lines: impl Iterator<Item = &'a &'a str>, mut remaining: usize) -> usize {
+    lines
+        .take(PATCH_EDGE_LINES)
+        .take_while(|line| {
+            let Some(next) = remaining.checked_sub(line.len() + 1) else {
+                return false;
+            };
+            remaining = next;
+            true
+        })
+        .count()
 }
 
 /// Split a unified diff into per-file sections starting at `diff --git`.
@@ -216,21 +234,86 @@ fn split_file_sections(diff: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Best-effort path from a diff section (ASCII bytes): prefer `+++/---`
-/// header sides, falling back to the destination path in the `diff --git`
-/// header for rename-only sections and `unknown` when neither is present.
+/// Read paths from the extended headers before inspecting the diff header.
 fn patch_filename(section: &str) -> Option<String> {
-    let header = section
-        .lines()
-        .find(|line| line.starts_with("diff --git "))
-        .and_then(|line| String::from_utf8(line.bytes().collect::<Vec<u8>>()).ok())
-        .or_else(|| section.lines().next().map(str::to_owned))?;
-    let mut sides = header
-        .split_ascii_whitespace()
-        .skip(2)
-        .map(Path::new)
-        .filter_map(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned());
-    let destination = sides.next();
-    sides.next().or(destination)
+    let mut lines = section.lines();
+    let header = lines.next()?.strip_prefix("diff --git ")?;
+    let mut source = None;
+    for line in lines.take_while(|line| !line.starts_with("@@")) {
+        if let Some(path) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            return decode_git_path(path);
+        }
+        if let Some(path) = line.strip_prefix("--- ") {
+            source = prefixed_path(path, "a/");
+        }
+        if let Some(path) = line.strip_prefix("+++ ") {
+            return prefixed_path(path, "b/").or(source);
+        }
+    }
+    diff_header_path(header)
+}
+
+fn diff_header_path(header: &str) -> Option<String> {
+    if let Some(source) = header.strip_prefix('"') {
+        let end = source.char_indices().find_map(|(index, ch)| {
+            if ch != '"' {
+                return None;
+            }
+            let escapes = source.as_bytes()[..index]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            (escapes % 2 == 0).then_some(index)
+        })?;
+        return prefixed_path(source.get(end + 2..)?, "b/");
+    }
+    if let Some((_, destination)) = header.split_once(" \"b/") {
+        return prefixed_path(&format!("\"b/{destination}"), "b/");
+    }
+    let sides = || {
+        header
+            .match_indices(" b/")
+            .map(|(index, _)| (&header[..index], &header[index + 1..]))
+    };
+    let (_, destination) = sides()
+        .find(|(left, right)| left.strip_prefix("a/") == right.strip_prefix("b/"))
+        .or_else(|| sides().next())?;
+    prefixed_path(destination, "b/")
+}
+
+fn prefixed_path(path: &str, prefix: &str) -> Option<String> {
+    let path = path.strip_suffix('\t').unwrap_or(path);
+    Some(decode_git_path(path)?.strip_prefix(prefix)?.to_owned())
+}
+
+fn decode_git_path(path: &str) -> Option<String> {
+    let Some(quoted) = path.strip_prefix('"') else {
+        return Some(path.to_owned());
+    };
+    let mut bytes = quoted.strip_suffix('"')?.bytes();
+    let mut decoded = Vec::new();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'\\' {
+            decode_escape(&mut bytes)?
+        } else {
+            byte
+        };
+        decoded.push(byte);
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+fn decode_escape(bytes: &mut std::str::Bytes<'_>) -> Option<u8> {
+    let byte = bytes.next()?;
+    if (b'0'..=b'3').contains(&byte) {
+        let second = (bytes.next()? as char).to_digit(8)? as u8;
+        let third = (bytes.next()? as char).to_digit(8)? as u8;
+        return Some((byte - b'0') * 64 + second * 8 + third);
+    }
+    let index = b"abtnvfr\\\"".iter().position(|&escape| escape == byte)?;
+    Some(b"\x07\x08\t\n\x0b\x0c\r\\\""[index])
 }

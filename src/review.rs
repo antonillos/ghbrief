@@ -102,7 +102,7 @@ pub async fn review_bundle_with_gh(input: ReviewInput, gh_bin: &Path) -> Result<
             &input.repo,
             input.number,
         )
-        .await;
+        .await?;
     }
 
     Ok(json!({ "host": host, "viewer": login, "pullRequest": pull }))
@@ -117,24 +117,36 @@ async fn add_initial_extras(
     owner: &str,
     repo: &str,
     number: i32,
-) {
-    let comparison = compare_commits(
-        gh_bin,
-        host,
-        owner,
-        repo,
-        &pull["baseRef"]["target"]["oid"],
-        &pull["headRefOid"],
-    )
-    .await;
+) -> Result<(), String> {
+    let total = pull
+        .remove("changedFilesCount")
+        .and_then(|count| count.as_u64());
+    let base = pull.remove("baseRef").unwrap_or(Value::Null)["target"]["oid"].clone();
+    let comparison = compare_commits(gh_bin, host, owner, repo, &base, &pull["headRefOid"]).await;
     pull.insert("branchComparison".into(), comparison);
-    pull.remove("baseRef");
     let (files, diff) = tokio::join!(
-        changed_files_section(gh_bin, host, owner, repo, number),
+        changed_files_section(gh_bin, host, owner, repo, number, total),
         diff_section(gh_bin, host, owner, repo, number),
     );
+    if files["status"] == "available" || diff["status"] == "available" {
+        let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
+        let args = ["api", "--hostname", host, &endpoint];
+        let current: Value =
+            run_gh(gh_bin, &args, "verifying PR revision after reading changes").await?;
+        let expected_base = base
+            .as_str()
+            .or_else(|| pull.get("baseRefOid").and_then(Value::as_str));
+        if current["head"]["sha"].as_str() != pull["headRefOid"].as_str()
+            || current["base"]["sha"].as_str() != expected_base
+        {
+            return Err(
+                "PR base or head changed while reading changes. Retry the initial page.".into(),
+            );
+        }
+    }
     pull.insert("changedFiles".into(), files);
     pull.insert("diff".into(), diff);
+    Ok(())
 }
 
 fn build_graphql_args(input: &ReviewInput, host: &str, login: &str) -> Vec<String> {

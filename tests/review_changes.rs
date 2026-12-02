@@ -143,6 +143,12 @@ fn assert_beyond_budget_projection(section: &Value) {
     assert!(section["diffOmittedLines"].as_u64().unwrap() > 4000);
     let files = section["files"].as_array().unwrap();
     assert_eq!(files.len(), 81);
+    let patch_bytes: usize = files
+        .iter()
+        .filter_map(|file| file["patch"].as_str())
+        .map(str::len)
+        .sum();
+    assert!(patch_bytes <= 60_000);
     let stats_only: Vec<&Value> = files
         .iter()
         .filter(|file| file["patchOmitted"] == true)
@@ -170,8 +176,36 @@ fn compact_diff_maps_renames_deletions_and_unnamed_sections() {
     let files = section["files"].as_array().unwrap();
     assert_eq!(files[0]["filename"], "new-name.rs");
     assert_eq!(files[1]["filename"], "gone.rs");
-    assert_eq!(files[2]["filename"], "x");
+    assert_eq!(files[2]["filename"], "./x");
     assert_eq!(section["diffTruncated"], false);
+}
+
+#[test]
+fn compact_diff_preserves_full_and_quoted_paths() {
+    let first = file_section("src/lib.rs", &["+source"]);
+    let second = file_section("tests/lib.rs", &["+test"]);
+    let spaced = file_section("docs/my file.md", &["+text"]);
+    let quoted = concat!(
+        r#"diff --git "a/docs/\303\251.txt" "b/docs/\303\251.txt""#,
+        "\nnew file mode 100644\n"
+    );
+    let section = compact_diff(&format!("{first}{second}{spaced}{quoted}"));
+    let files = section["files"].as_array().unwrap();
+    assert_eq!(files[0]["filename"], "src/lib.rs");
+    assert_eq!(files[1]["filename"], "tests/lib.rs");
+    assert_eq!(files[2]["filename"], "docs/my file.md");
+    assert_eq!(files[3]["filename"], "docs/é.txt");
+}
+
+#[test]
+fn compact_diff_keeps_the_tail_after_an_oversized_line() {
+    let oversized = format!("+{}", "x".repeat(5000));
+    let input = file_section("file.txt", &[&oversized, "+tail"]);
+    let section = compact_diff(&input);
+    let entry = &section["files"][0];
+    assert!(entry["patch"].as_str().unwrap().ends_with("+tail"));
+    assert_eq!(entry["omittedLines"], 1);
+    assert_eq!(section["diffOmittedLines"], 1);
 }
 
 #[test]

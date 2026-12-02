@@ -178,6 +178,7 @@ mod unix_cli_tests {
                         "viewerReactions": [{ "content": "EYES", "viewerHasReacted": true }],
                         "baseRefName": "main",
                         "baseRefOid": BASE_SHA,
+                        "changedFilesCount": 2,
                         "headRefName": "feat/cache",
                         "headRefOid": HEAD_SHA,
                         "baseRef": { "target": { "oid": BASE_SHA } },
@@ -208,9 +209,10 @@ mod unix_cli_tests {
             "mergeBaseSha": BASE_SHA
         });
         let diff = sample_diff_fixture();
+        let revision = json!({ "head": { "sha": HEAD_SHA }, "base": { "sha": BASE_SHA } });
 
         let script = format!(
-            "case \"$*\" in\n  *\"auth status\"*) printf '%s\\n' '{auth}' ;;\n  *\"graphql\"*) printf '%s\\n' '{gql}' ;;\n  *\"v3.diff\"*) printf '%s' '{diff}' ;;\n  *\"files?per_page=100\"*) printf '%s\\n' '{files}' ;;\n  *) printf '%s\\n' '{cmp}' ;;\nesac"
+            "case \"$*\" in\n  *\"auth status\"*) printf '%s\\n' '{auth}' ;;\n  *\"graphql\"*) printf '%s\\n' '{gql}' ;;\n  *\"v3.diff\"*) printf '%s' '{diff}' ;;\n  *\"files?per_page=100\"*) printf '%s\\n' '{files}' ;;\n  *\"pulls/\"[0-9]*) printf '%s\\n' '{revision}' ;;\n  *) printf '%s\\n' '{cmp}' ;;\nesac"
         );
 
         let (dir, gh_path) = write_mock_gh(&script);
@@ -251,6 +253,37 @@ mod unix_cli_tests {
         let comments = pr["viewerComments"]["nodes"].as_array().unwrap();
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0]["id"], "IC_3");
+    }
+
+    #[tokio::test]
+    async fn detects_revision_changes_and_counts_files_beyond_three_pages() {
+        let auth = json!({
+            "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
+        });
+        let mut gql = sample_graphql_fixture();
+        gql["data"]["repository"]["pullRequest"]["changedFilesCount"] = json!(450);
+        let full = json!(vec![json!({"filename": "z.txt"}); 100]);
+        let fourth = json!(vec![json!({"filename": "a.txt"}); 100]);
+        let last = json!(vec![json!({"filename": "b.txt"}); 50]);
+        for head in [HEAD_SHA, BASE_SHA] {
+            let revision = json!({"head": {"sha": head}, "base": {"sha": BASE_SHA}});
+            let script = format!(
+                "case \"$*\" in\n *\"auth status\"*) printf '%s\\n' '{auth}' ;;\n *\"graphql\"*) printf '%s\\n' '{gql}' ;;\n *\"v3.diff\"*) printf '' ;;\n *\"&page=4\") printf '%s\\n' '{fourth}' ;;\n *\"&page=5\") printf '%s\\n' '{last}' ;;\n *\"files?per_page=100\"*) printf '%s\\n' '{full}' ;;\n *\"pulls/7\") printf '%s\\n' '{revision}' ;;\n *) printf '{{}}' ;;\nesac"
+            );
+            let (dir, gh_path) = write_mock_gh(&script);
+            let mut input = base_input();
+            input.expected_head_sha = Some(HEAD_SHA.into());
+            let result = review_bundle_with_gh(input, &gh_path).await;
+            let _ = fs::remove_dir_all(dir);
+            if head == HEAD_SHA {
+                let bundle = result.unwrap();
+                let files = &bundle["pullRequest"]["changedFiles"];
+                assert_eq!(files["nodes"][0]["filename"], "a.txt");
+                assert_eq!(files["omittedFiles"], 250);
+            } else {
+                assert!(result.unwrap_err().contains("PR base or head changed"));
+            }
+        }
     }
 
     #[tokio::test]

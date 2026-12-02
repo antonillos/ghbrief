@@ -13,6 +13,7 @@ query(
         author { __typename login }
         viewerReactions: reactionGroups { content viewerHasReacted }
         baseRefName baseRefOid headRefName
+        changedFilesCount: changedFiles
         baseRef { target { oid } }
         copilotReview: reviews(last: 1, author: "copilot-pull-request-reviewer", states: [APPROVED, CHANGES_REQUESTED, COMMENTED]) {
           nodes { ...CopilotReview }
