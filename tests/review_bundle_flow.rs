@@ -245,6 +245,7 @@ mod unix_cli_tests {
                 .contains("+edition = \"2024\"")
         );
         assert_eq!(pr["copilotReview"]["body"], "Newer review");
+        assert_eq!(pr["reviewDecision"], "REVIEW_REQUIRED");
         assert_eq!(pr["checks"]["contexts"]["summary"]["SUCCESS"], 1);
         assert_eq!(
             pr["checks"]["contexts"]["nodes"].as_array().unwrap().len(),

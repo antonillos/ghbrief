@@ -174,6 +174,9 @@ mod unix_triage_tests {
         let _ = fs::remove_dir_all(dir);
 
         let issue = &res["issue"];
+        assert_eq!(res["viewer"], "reviewer-user");
+        assert_eq!(issue["updatedAt"], "2026-11-30T10:00:00Z");
+        assert_eq!(issue["author"]["login"], "pm-user");
         assert_eq!(issue["labels"], json!(["enhancement"]));
         assert_eq!(issue["assignees"], json!(["dev-a"]));
         assert_eq!(

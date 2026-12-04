@@ -4,7 +4,9 @@ A local Rust MCP server for compact GitHub pull request review, dispatch, issue 
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`, or `board_scan` with `{"org":"octocat","number":1972,"repository":"example"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and verifies it against the GraphQL viewer, returning structured JSON in MCP `structuredContent`. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form. `ci_failures` stays pull-request-scoped; call `ci_logs` with a workflow run id or a job id for runs that are not tied to a PR (push, scheduled, workflow_dispatch).
+Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`, or `board_scan` with `{"org":"octocat","number":1972,"repository":"example"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and reports it as `viewer` in MCP `structuredContent`. Tools that use GraphQL also verify the account against the GraphQL viewer. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form. `ci_failures` stays pull-request-scoped; call `ci_logs` with a workflow run id or a job id for runs that are not tied to a PR (push, scheduled, workflow_dispatch).
+
+For reads covered by a bundle or scan, reuse its response before issuing another GitHub query. Compare the returned `viewer` with the expected account for the repository. This verifies the active `gh` identity used by ghbrief. Verify the account on the GitHub MCP connection separately when using that connection, and repeat the check if the connection or account changes.
 
 ## `pr_review_bundle`
 
@@ -52,7 +54,7 @@ Scans open issues in descending creation order with a stable per-issue fingerpri
 
 Collects issue specification readiness context in a single GraphQL request:
 
-- **Core metadata & planning state:** `number`, `title`, `body`, `url`, `state`, `stateReason`, `issueType`, native planning `status` (`name` and `category`), `labels`, `assignees`, and `duplicateOf`.
+- **Core metadata & planning state:** `number`, `title`, `body`, `url`, `state`, `stateReason`, `updatedAt`, `author`, `issueType`, native planning `status` (`name` and `category`), `labels`, `assignees`, and `duplicateOf`.
 - **Hierarchy & native dependencies:** `parent` (up to two levels for Epic/Initiative), `subIssues`, `blockedBy`, `blocking`, `relatesTo`, and `closedByPullRequestsReferences` (including closed and merged PRs).
 - **`projectItems`:** linked `ProjectV2` boards with field values compacted into a flat `fields` map (`Status`, iteration `Sprint`, etc.).
 - **`comments`:** issue conversation comments with `id` (`IC_...`), `databaseId`, `isMinimized`, `minimizedReason`, and `viewerCanMinimize` (filtering single-line slash commands and bounding minimized bodies to 500 characters).
@@ -93,7 +95,7 @@ Optional on both paths: `error_patterns` (1–10 entries replacing the default s
 Scans a ProjectV2 board (organization-owned) for conflict screening without pulling the whole board into the chat:
 
 - Each item returns `type` (`Issue` or `PullRequest`), `number`, `state`, `repository` (`nameWithOwner`), `status` (the item's `Status` single-select value, fetched independently of the compact fields) and `fields`: a compacted, sorted `[name, value]` list (single-select names, text values, iteration titles; the generated `Title` field is dropped).
-- **Filters:** `repository` matches the full `nameWithOwner` or the short repo name, case-insensitively; `status` matches the item's `Status` value, case-insensitively.
+- **Filters:** `repository` matches the full `nameWithOwner` or the short repo name. Use `status` for one Status value or `statuses` for any value in a non-empty list. `title_contains` matches a literal substring of the issue or pull request title. Matching is case-insensitive, and items must satisfy every supplied filter. Results include `title` when using `title_contains`.
 - **Auto-pagination:** with any filter active, the binary follows `items.pageInfo` across up to 5 pages of 100 items per call, then returns `nextCursor` to continue sweeping the rest of the board. Without filters it returns one page plus `nextCursor` (`autoPaged: false`).
 - `totalItems` reports the board's total item count either way.
 

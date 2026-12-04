@@ -138,7 +138,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Scan ProjectV2 board items with compacted fields and optional repository/status filters for conflict screening, returning only numbers, states and field values.",
+        description = "Scan ProjectV2 issue and pull request titles, states and compacted fields for conflict screening. Filter by repository, one or more statuses, or a title substring.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn board_scan(

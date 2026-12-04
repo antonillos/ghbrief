@@ -1,4 +1,4 @@
-query($org: String!, $number: Int!, $cursor: String, $first: Int!) {
+query($org: String!, $number: Int!, $cursor: String, $first: Int!, $includeTitle: Boolean!) {
   viewer { login }
   organization(login: $org) {
     projectV2(number: $number) {
@@ -13,11 +13,13 @@ query($org: String!, $number: Int!, $cursor: String, $first: Int!) {
             __typename
             ... on Issue {
               number
+              title @include(if: $includeTitle)
               state
               repository { nameWithOwner }
             }
             ... on PullRequest {
               number
+              title @include(if: $includeTitle)
               state
               repository { nameWithOwner }
             }

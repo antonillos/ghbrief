@@ -38,6 +38,8 @@ mod unix_board_tests {
             host: None,
             repository: None,
             status: None,
+            statuses: None,
+            title_contains: None,
             cursor: None,
         }
     }
@@ -131,6 +133,7 @@ mod unix_board_tests {
         assert_eq!(nodes.len(), 4);
 
         let first = &nodes[0];
+        assert!(first.get("title").is_none());
         assert_eq!(first["type"], "Issue");
         assert_eq!(first["number"], 10);
         assert_eq!(first["status"], "In Progress");
@@ -180,6 +183,116 @@ mod unix_board_tests {
             5
         );
         assert_eq!(status_filtered["items"]["nodes"][0]["number"], 11);
+    }
+
+    fn paginated_title_fixture(include_title: bool) -> String {
+        let mut first: Value = serde_json::from_str(&payload()).unwrap();
+        let mut second = first.clone();
+        let mut pr = pr_item(20, "octocat/example", "OPEN");
+        pr["content"]["title"] = json!("Fix INGESTIÓN");
+        let mut wrong_status = issue_item(12, "octocat/example", "Done", None);
+        wrong_status["content"]["title"] = json!("Ingestión follow-up");
+        let mut no_status = wrong_status.clone();
+        no_status["status"] = Value::Null;
+        let mut wrong_repo = issue_item(13, "octocat/other", "Todo", None);
+        wrong_repo["content"]["title"] = json!("Ingestión in the other repo");
+        let items = &mut first["data"]["organization"]["projectV2"]["items"];
+        items["totalCount"] = json!(7);
+        items["nodes"] = json!([pr, wrong_status, no_status, wrong_repo]);
+
+        let mut issue = issue_item(10, "octocat/example", "En Revisión", None);
+        issue["content"]["title"] = json!("Improve ingestión throughput");
+        let mut wrong_title = issue_item(11, "octocat/example", "Todo", None);
+        wrong_title["content"]["title"] = json!("Improve reporting");
+        let no_title = issue_item(14, "octocat/example", "Todo", None);
+        let items = &mut second["data"]["organization"]["projectV2"]["items"];
+        items["totalCount"] = json!(7);
+        items["nodes"] = json!([issue, wrong_title, no_title]);
+        items["pageInfo"] = json!({ "hasNextPage": false, "endCursor": "LAST" });
+
+        if !include_title {
+            for page in [&mut first, &mut second] {
+                let nodes = page["data"]["organization"]["projectV2"]["items"]["nodes"]
+                    .as_array_mut()
+                    .unwrap();
+                for node in nodes {
+                    node["content"].as_object_mut().unwrap().remove("title");
+                }
+            }
+        }
+
+        let auth = r#"{"hosts":{"github.com":[{"active":true,"login":"reviewer-user"}]}}"#;
+        format!(
+            r#"case "$*" in
+  auth*) printf '%s\n' '{auth}' ;;
+  *includeTitle={include_title}*cursor=CUR*) printf '%s\n' '{second}' ;;
+  *includeTitle={include_title}*) printf '%s\n' '{first}' ;;
+  *) exit 9 ;;
+esac"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn filters_issue_and_pr_titles_across_pages() {
+        let (dir, gh_path) = write_mock_gh(&paginated_title_fixture(true));
+        let mut input = base_input();
+        input.repository = Some("example".into());
+        input.statuses = Some(vec!["EN REVISIÓN".into(), "IN PROGRESS".into()]);
+        input.title_contains = Some("Ingestión".into());
+        let filtered = board_scan_with_gh(input, &gh_path).await.unwrap();
+        let mut title_only = base_input();
+        title_only.title_contains = Some("reporting".into());
+        let title_filtered = board_scan_with_gh(title_only, &gh_path).await.unwrap();
+        let mut statuses_only = base_input();
+        statuses_only.statuses = Some(vec!["in progress".into()]);
+        let (status_dir, status_gh) = write_mock_gh(&paginated_title_fixture(false));
+        let status_filtered = board_scan_with_gh(statuses_only, &status_gh).await.unwrap();
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(status_dir);
+
+        assert_eq!(filtered["totalItems"], 7);
+        let items = &filtered["items"];
+        let nodes = items["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["number"], 20);
+        assert_eq!(nodes[0]["title"], "Fix INGESTIÓN");
+        assert_eq!(nodes[1]["number"], 10);
+        assert_eq!(nodes[1]["title"], "Improve ingestión throughput");
+        assert_eq!(items["pageInfo"]["hasNextPage"], false);
+        assert!(items["nextCursor"].is_null());
+        assert_eq!(items["autoPaged"], true);
+
+        let title_nodes = title_filtered["items"]["nodes"].as_array().unwrap();
+        assert_eq!(title_nodes.len(), 1);
+        assert_eq!(title_nodes[0]["number"], 11);
+        assert_eq!(title_filtered["items"]["autoPaged"], true);
+        assert_eq!(
+            status_filtered["items"]["nodes"].as_array().unwrap().len(),
+            1
+        );
+        assert!(status_filtered["items"]["nodes"][0].get("title").is_none());
+        assert_eq!(status_filtered["items"]["autoPaged"], true);
+    }
+
+    #[test]
+    fn validates_status_list_and_title_filter() {
+        let mut input = base_input();
+        input.statuses = Some(vec!["Todo".into()]);
+        input.status = Some("In Progress".into());
+        assert_eq!(
+            input.validate("github.com"),
+            Err("Supply either status or statuses.".into())
+        );
+
+        input.status = None;
+        for statuses in [vec![], vec!["Todo".into(), "  ".into()]] {
+            input.statuses = Some(statuses);
+            assert!(input.validate("github.com").is_err());
+        }
+
+        input.statuses = Some(vec!["Todo".into()]);
+        input.title_contains = Some("  ".into());
+        assert!(input.validate("github.com").is_err());
     }
 
     #[test]
