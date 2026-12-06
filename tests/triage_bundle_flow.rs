@@ -194,6 +194,34 @@ mod unix_triage_tests {
     }
 
     #[tokio::test]
+    async fn triage_distinguishes_dns_failure_from_other_cli_errors() {
+        let auth = json!({
+            "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
+        });
+        for (stderr, expected) in [
+            (
+                "dial tcp: lookup api.github.com: no such host",
+                "Check DNS and network access from the ghbrief environment.",
+            ),
+            (
+                "gh: error",
+                "Check authentication, repository access and rate limits.",
+            ),
+        ] {
+            let script = format!(
+                "if [ \"$1\" = auth ]; then printf '%s\\n' '{auth}'; else printf '%s\\n' '{stderr} private-detail' >&2; exit 1; fi"
+            );
+            let (dir, gh_path) = write_mock_gh(&script);
+            let result = issue_triage_bundle_with_gh(base_input(), &gh_path).await;
+            let _ = fs::remove_dir_all(dir);
+
+            let error = result.expect_err("the GitHub query fails");
+            assert!(error.ends_with(expected), "{error}");
+            assert!(!error.contains("private-detail"));
+        }
+    }
+
+    #[tokio::test]
     async fn mcp_triage_returns_structured_error_when_saturated() {
         let server = Ghbrief::new(0);
         let call = server.issue_triage_bundle(Parameters(base_input())).await;

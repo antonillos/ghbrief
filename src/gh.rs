@@ -191,10 +191,7 @@ pub async fn run_gh<T: DeserializeOwned>(
         .map_err(|_| format!("GitHub CLI timed out while {operation}."))?
         .map_err(|error| map_spawn_error(&error, operation))?;
     if !output.status.success() {
-        return Err(format!(
-            "GitHub CLI failed while {operation} ({}). Check authentication, repository access and rate limits.",
-            output.status
-        ));
+        return Err(command_failure(&output, operation));
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|_| format!("GitHub CLI returned invalid JSON while {operation}."))
@@ -218,10 +215,7 @@ pub async fn run_gh_text(
         .map_err(|_| format!("GitHub CLI timed out while {operation}."))?
         .map_err(|error| map_spawn_error(&error, operation))?;
     if !output.status.success() {
-        return Err(format!(
-            "GitHub CLI failed while {operation} ({}). Check authentication, repository access and rate limits.",
-            output.status
-        ));
+        return Err(command_failure(&output, operation));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -257,6 +251,19 @@ fn is_actions_timestamp(prefix: &[u8]) -> bool {
             || fraction.strip_prefix(b".").is_some_and(|digits| {
                 (1..=9).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
             }))
+}
+
+fn command_failure(output: &std::process::Output, operation: &str) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let hint = if stderr.contains("no such host") {
+        "Check DNS and network access from the ghbrief environment."
+    } else {
+        "Check authentication, repository access and rate limits."
+    };
+    format!(
+        "GitHub CLI failed while {operation} ({}). {hint}",
+        output.status
+    )
 }
 
 fn map_spawn_error(error: &std::io::Error, operation: &str) -> String {
