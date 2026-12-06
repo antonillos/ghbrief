@@ -257,6 +257,8 @@ fn command_failure(output: &std::process::Output, operation: &str) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let hint = if stderr.contains("no such host") {
         "Check DNS and network access from the ghbrief environment."
+    } else if stderr.contains("required scopes") && stderr.contains("['read:project']") {
+        "GitHub Projects data requires the read:project scope on the active gh credential."
     } else {
         "Check authentication, repository access and rate limits."
     };

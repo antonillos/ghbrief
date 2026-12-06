@@ -194,7 +194,7 @@ mod unix_triage_tests {
     }
 
     #[tokio::test]
-    async fn triage_distinguishes_dns_failure_from_other_cli_errors() {
+    async fn triage_reports_recognized_cli_failures_without_exposing_stderr() {
         let auth = json!({
             "hosts": { "github.com": [{ "active": true, "login": "reviewer-user" }] }
         });
@@ -204,10 +204,15 @@ mod unix_triage_tests {
                 "Check DNS and network access from the ghbrief environment.",
             ),
             (
+                "gh: Your token has not been granted the required scopes to execute this query. The number field requires one of the following scopes: ['read:project'], but your token has only been granted the: ['repo'] scopes.",
+                "GitHub Projects data requires the read:project scope on the active gh credential.",
+            ),
+            (
                 "gh: error",
                 "Check authentication, repository access and rate limits.",
             ),
         ] {
+            let stderr = stderr.replace('\'', "'\\''");
             let script = format!(
                 "if [ \"$1\" = auth ]; then printf '%s\\n' '{auth}'; else printf '%s\\n' '{stderr} private-detail' >&2; exit 1; fi"
             );
