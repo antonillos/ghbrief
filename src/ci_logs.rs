@@ -62,7 +62,7 @@ pub struct CiLogsInput {
 
 /// The selector chosen by exactly one of the identifying inputs.
 #[derive(Debug, PartialEq, Eq)]
-enum CiLogsTarget {
+pub(crate) enum CiLogsTarget {
     Run { run_id: i64, attempt: Option<u32> },
     Job(i64),
 }
@@ -149,7 +149,7 @@ fn validate_run_attempt(attempt: Option<u32>) -> Result<(), String> {
 }
 
 /// Parse `run_id` or `run_id/attempt` into its numeric parts.
-fn parse_run_spec(spec: &str) -> Result<CiLogsTarget, String> {
+pub(crate) fn parse_run_spec(spec: &str) -> Result<CiLogsTarget, String> {
     let message = "Supply workflow_run_id as run_id or run_id/attempt with numeric values.";
     let Some((run_id, attempt)) = split_run_spec(spec) else {
         return Err(message.into());
@@ -309,7 +309,7 @@ fn count_unavailable(entries: &[Value]) -> usize {
 }
 
 /// Build the compact run metadata of the digest reply.
-fn run_view(run: &Value, requested_attempt: Option<u32>) -> Value {
+pub(crate) fn run_view(run: &Value, requested_attempt: Option<u32>) -> Value {
     let mut view = json!({
         "id": run["id"],
         "name": run["name"],
@@ -428,7 +428,7 @@ fn matching_attempt_job(listing: &Value, original: &Value) -> Result<Value, Stri
 }
 
 /// REST `GET /repos/{o}/{r}/actions/runs/{id}` (latest attempt).
-async fn fetch_workflow_run(
+pub(crate) async fn fetch_workflow_run(
     gh_bin: &Path,
     host: &str,
     owner: &str,
@@ -497,7 +497,7 @@ fn job_view(job: &Value) -> Value {
 /// or `/runs/{id}/attempts/{n}/jobs` for a requested one — up to
 /// `JOB_PAGE_LIMIT` pages of `PAGE_SIZE`; `jobsHaveMore` reports when the
 /// run recorded more jobs than were fetched.
-async fn list_run_jobs(
+pub(crate) async fn list_run_jobs(
     gh_bin: &Path,
     host: &str,
     owner: &str,

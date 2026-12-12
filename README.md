@@ -90,6 +90,14 @@ Same extracted evidence shape as `ci_failures` (summary, failureBlock, errorMatc
 
 Optional on both paths: `error_patterns` (1–10 entries replacing the default set), `log_line_limit` (1000–40000, default 40000) and `error_context_lines` (0–10, default 2). A completed run with no failed jobs reports `message: "No failed jobs found in the workflow run."`; an in-progress run reports that it has not completed yet. When a job's log cannot be downloaded (expired, protected, permission error), the entry stays in `jobs` with `logAvailability: "unavailable"` and the `evidence.error` reason while the rest of the digest proceeds.
 
+## CI after a direct push
+
+1. Call `ci_runs` with `owner`, `repo` and the full `head_sha`. Optionally narrow the query with `event: "push"`, `branch` or `workflow` (ID or file name). Follow `nextPage` with the same filters. An empty complete result means no matches are currently visible. After a push, retry with increasing delays until a caller-defined deadline. Multiple results identify separate runs. If `hasMore` is true and `nextPage` is null, GitHub's search limit has been reached.
+2. Call `ci_run_status` with `workflow_run_id: "id/attempt"` from the chosen result and pass its `headSha` as `expected_head_sha`. Each call returns one snapshot, with status, conclusion and any reported active step per job. Poll in the caller until the attempt completes. With only a run ID, each call resolves the latest attempt before reading jobs.
+3. For a failed job, call `ci_logs` with the reported `jobId` as `job_id`, or request evidence for the entire attempt using the same `workflow_run_id`.
+
+Both tools report `host` and `viewer`. Compare the viewer with the expected GitHub login. Status returns up to 300 jobs and reports API, fetched and returned counts plus `jobsHaveMore`.
+
 ## `board_scan`
 
 Scans a ProjectV2 board (organization-owned) for conflict screening without pulling the whole board into the chat:

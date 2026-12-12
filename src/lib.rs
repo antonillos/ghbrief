@@ -1,6 +1,7 @@
 pub mod board;
 pub mod ci;
 pub mod ci_logs;
+pub mod ci_runs;
 pub mod dispatch;
 pub mod gh;
 pub mod reconcile;
@@ -12,6 +13,7 @@ pub mod triage;
 use board::{BoardScanInput, board_scan};
 use ci::{CiFailuresInput, ci_failures};
 use ci_logs::{CiLogsInput, ci_logs};
+use ci_runs::{CiRunStatusInput, CiRunsInput, ci_run_status, ci_runs};
 use dispatch::{DispatchScanInput, dispatch_scan};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
@@ -135,6 +137,33 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(ci_logs(input).await)
+    }
+
+    #[tool(
+        description = "Find GitHub Actions workflow runs by full commit SHA with optional event, branch and workflow filters.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn ci_runs(&self, Parameters(input): Parameters<CiRunsInput>) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(ci_runs(input).await)
+    }
+
+    #[tool(
+        description = "Read workflow run and job status for a single attempt, including active steps, without fetching logs.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn ci_run_status(
+        &self,
+        Parameters(input): Parameters<CiRunStatusInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(ci_run_status(input).await)
     }
 
     #[tool(
