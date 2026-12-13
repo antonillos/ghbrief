@@ -140,3 +140,234 @@ async fn run_status_pins_attempt_and_reports_live_steps_without_logs() {
         .unwrap_err();
     assert!(error.contains("does not belong to the requested run"));
 }
+
+fn pr_status_mock(pr: Value) -> Mock {
+    let reply = json!({"data":{"viewer":{"login":"antonillos"},
+        "repository":{"pullRequest":pr}}});
+    Mock::new(&format!(
+        r#"*" graphql "*" -f owner=antonillos -f repo=makevn -F number=343") echo '{reply}' ;;"#
+    ))
+}
+
+fn pr_status_args(expected: &str) -> ghbrief::ci_runs::CiStatusInput {
+    serde_json::from_value(json!({"owner":"antonillos","repo":"makevn","number":343,
+        "expected_head_sha":expected}))
+    .unwrap()
+}
+
+fn pr_snapshot(state: &str, check_state: &str, rollup_sha: &str) -> Value {
+    json!({"headRefOid":SHA,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED",
+    "statusCheckRollup":{"state":state,"commit":{"oid":rollup_sha},"contexts":{
+        "totalCount":152,
+        "checkRunCountsByState":[{"state":"SUCCESS","count":150},
+            {"state":check_state,"count":1}],
+        "statusContextCountsByState":[{"state":"SUCCESS","count":1}]
+    }}})
+}
+
+#[tokio::test]
+async fn pr_ci_status_uses_rollup_totals_and_reports_merge_state() {
+    use ghbrief::ci_runs::ci_status_with_gh;
+
+    for (state, check_state, verdict, completed) in [
+        ("PENDING", "QUEUED", "pending", 151),
+        ("FAILURE", "QUEUED", "failing", 151),
+        ("SUCCESS", "NEUTRAL", "passing", 152),
+    ] {
+        let mock = pr_status_mock(pr_snapshot(state, check_state, SHA));
+        let reply = ci_status_with_gh(pr_status_args(SHA), &mock.0)
+            .await
+            .unwrap();
+        assert_eq!(reply["viewer"], "antonillos");
+        assert_eq!(reply["headSha"], SHA);
+        assert_eq!(reply["mergeable"], "MERGEABLE");
+        assert_eq!(reply["mergeStateStatus"], "BLOCKED");
+        assert_eq!(
+            reply["checks"],
+            json!({
+                "state":verdict,"rollupState":state,"completed":completed,"total":152
+            })
+        );
+    }
+
+    let mock = pr_status_mock(json!({"headRefOid":SHA,"statusCheckRollup":null}));
+    let reply = ci_status_with_gh(pr_status_args(SHA), &mock.0)
+        .await
+        .unwrap();
+    assert_eq!(reply["checks"]["state"], "noChecks");
+    assert_eq!(reply["checks"]["total"], 0);
+}
+
+#[tokio::test]
+async fn pr_ci_status_rejects_mismatched_shas() {
+    use ghbrief::ci_runs::ci_status_with_gh;
+
+    let mock = pr_status_mock(pr_snapshot("SUCCESS", "SUCCESS", SHA));
+    let error = ci_status_with_gh(pr_status_args(OTHER), &mock.0)
+        .await
+        .unwrap_err();
+    assert!(error.contains("did not match expected_head_sha"));
+
+    let mock = pr_status_mock(pr_snapshot("SUCCESS", "SUCCESS", OTHER));
+    let error = ci_status_with_gh(pr_status_args(SHA), &mock.0)
+        .await
+        .unwrap_err();
+    assert!(error.contains("does not belong to the pull request head"));
+}
+
+#[tokio::test]
+async fn status_accepts_git_refs_and_rejects_ambiguous_selectors() {
+    use ghbrief::ci_runs::ci_status_with_gh;
+    for object in [
+        json!({"headRefOid":SHA}),
+        json!({"target":{"headRefOid":SHA}}),
+    ] {
+        let reply =
+            json!({"data":{"viewer":{"login":"antonillos"},"repository":{"object":object}}});
+        let mock = Mock::new(&format!(r#"*" -f ref=feature/a") echo '{reply}' ;;"#));
+        let mut args = pr_status_args(SHA);
+        args.number = None;
+        args.r#ref = Some("feature/a".into());
+        let reply = ci_status_with_gh(args, &mock.0).await.unwrap();
+        assert_eq!(reply["headSha"], SHA);
+        assert!(reply["mergeable"].is_null());
+        let mut invalid = pr_status_args(SHA);
+        invalid.r#ref = Some("main".into());
+        assert!(ci_status_with_gh(invalid, &mock.0).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn branch_only_discovery_and_http_errors() {
+    let mock = Mock::new(&format!(
+        r#"
+    *"runs -f per_page=30 -f page=1 -f branch=main") echo '{}' ;;
+    *"branch=private") echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;
+    *"branch=gone") echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+    "#,
+        json!({"total_count":1,"workflow_runs":[run(5,SHA)]})
+    ));
+    for (branch, expected) in [
+        ("main", ""),
+        ("private", "403 Forbidden"),
+        ("gone", "404 Not Found"),
+        ("", "head_sha or branch"),
+    ] {
+        let args =
+            serde_json::from_value(json!({"owner":"antonillos","repo":"makevn","branch":branch}))
+                .unwrap();
+        let reply = ci_runs_with_gh(args, &mock.0).await;
+        if expected.is_empty() {
+            assert_eq!(reply.unwrap()["runs"][0]["id"], 5);
+        } else {
+            assert!(reply.unwrap_err().contains(expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn workflow_artifact_lookup_pins_the_latest_matching_run() {
+    use ghbrief::ci_artifacts::ci_artifacts;
+    let mock = Mock::new(
+        r#"
+    *"actions/workflows/ci.yml/runs -f per_page=1 -f branch=main") echo '{"workflow_runs":[{"id":99}]}' ;;
+    *"actions/runs/99/artifacts "*) echo '{"total_count":0,"artifacts":[]}' ;;
+    "#,
+    );
+    let mut args =
+        json!({"owner":"antonillos","repo":"makevn","workflow":"ci.yml","branch":"main"});
+    let reply = ci_artifacts(serde_json::from_value(args.clone()).unwrap(), &mock.0)
+        .await
+        .unwrap();
+    assert_eq!(reply["runId"], 99);
+    args["page"] = json!(2);
+    assert!(
+        ci_artifacts(serde_json::from_value(args).unwrap(), &mock.0)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn artifact_pages_keep_api_counts_when_filtering() {
+    use ghbrief::ci_artifacts::ci_artifacts;
+    let listing = json!({"total_count":2,"artifacts":[{"id":7,"name":"report","expired":false,
+        "size_in_bytes":22,"workflow_run":{"id":4,"head_sha":SHA,"head_branch":"main"}}]});
+    let mock = Mock::new(&format!(
+        r#"*"actions/runs/4/artifacts -f per_page=1 -f page="*" -f name=report") echo '{listing}' ;;"#
+    ));
+    let mut args = json!({"owner":"antonillos","repo":"makevn","workflow_run_id":4,"name":"report",
+        "limit":1,"head_sha":OTHER,"branch":"main"});
+    let first = ci_artifacts(serde_json::from_value(args.clone()).unwrap(), &mock.0)
+        .await
+        .unwrap();
+    assert_eq!(first["artifactsFetched"], 1);
+    assert_eq!(first["artifactsReturned"], 0);
+    assert_eq!(first["nextPage"], 2);
+    args["page"] = json!(2);
+    args["head_sha"] = json!(SHA);
+    let last = ci_artifacts(serde_json::from_value(args.clone()).unwrap(), &mock.0)
+        .await
+        .unwrap();
+    assert_eq!(last["artifacts"][0]["runId"], 4);
+    assert!(last["nextPage"].is_null());
+    args["limit"] = json!(101);
+    assert!(
+        ci_artifacts(serde_json::from_value(args).unwrap(), &mock.0)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn artifact_download_preserves_existing_files_and_cleans_up_failures() {
+    use ghbrief::ci_artifacts::ci_artifact_download;
+    let mock = Mock::new(
+        r#"
+    *artifacts/7) echo '{"id":7,"expired":false,"size_in_bytes":22}' ;;
+    *artifacts/7/zip) printf 'PK\005\006'; dd if=/dev/zero bs=18 count=1 2>/dev/null ;;
+    *artifacts/8) echo '{"id":8,"expired":true}' ;;
+    *artifacts/9) echo '{"id":9,"expired":false,"size_in_bytes":22}' ;;
+    *artifacts/9/zip) printf 'PK\003\004' ;;
+    "#,
+    );
+    let dest = mock.0.with_extension("zip");
+    let args = |id: u64| {
+        serde_json::from_value(json!({"owner":"antonillos","repo":"makevn",
+        "artifact_id":id,"dest":dest}))
+        .unwrap()
+    };
+    for id in [8, 9] {
+        assert!(ci_artifact_download(args(id), &mock.0).await.is_err());
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("zip.part").exists());
+    }
+    let reply = ci_artifact_download(args(7), &mock.0).await.unwrap();
+    assert_eq!(reply["sizeInBytes"], 22);
+    fs::write(&dest, "existing").unwrap();
+    assert!(ci_artifact_download(args(7), &mock.0).await.is_err());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "existing");
+    fs::remove_file(dest).unwrap();
+}
+
+#[test]
+fn mergeability_preserves_unknown_state() {
+    use ghbrief::review::mergeable_flag;
+    assert_eq!(mergeable_flag(&json!("MERGEABLE")), Some(true));
+    assert_eq!(mergeable_flag(&json!("CONFLICTING")), Some(false));
+    assert_eq!(mergeable_flag(&json!("UNKNOWN")), None);
+}
+
+#[test]
+fn retained_checks_link_to_actions_runs() {
+    let mut checks = json!({"contexts":{"nodes":[
+        {"detailsUrl":"https://github.com/o/r/actions/runs/123/job/9"},
+        {"detailsUrl":"https://example.com/?next=/actions/runs/99"},
+        {"detailsUrl":"https://github.com/o/r/actions/runs/invalid"}
+    ]}});
+    ghbrief::review::compact_checks(&mut checks);
+    let nodes = &checks["contexts"]["nodes"];
+    assert_eq!(nodes[0]["runId"], 123);
+    assert!(nodes[1]["runId"].is_null());
+    assert!(nodes[2]["runId"].is_null());
+}

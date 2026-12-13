@@ -1,5 +1,6 @@
 pub mod board;
 pub mod ci;
+pub mod ci_artifacts;
 pub mod ci_logs;
 pub mod ci_runs;
 pub mod dispatch;
@@ -12,8 +13,9 @@ pub mod triage;
 
 use board::{BoardScanInput, board_scan};
 use ci::{CiFailuresInput, ci_failures};
+use ci_artifacts::{CiArtifactDownloadInput, CiArtifactsInput, ci_artifact_download, ci_artifacts};
 use ci_logs::{CiLogsInput, ci_logs};
-use ci_runs::{CiRunStatusInput, CiRunsInput, ci_run_status, ci_runs};
+use ci_runs::{CiRunStatusInput, CiRunsInput, CiStatusInput, ci_run_status, ci_runs, ci_status};
 use dispatch::{DispatchScanInput, dispatch_scan};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
@@ -128,7 +130,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Read compact CI log evidence for a workflow run's failed jobs or a single job: final test summary, delimited failure block and error signature matches with context.",
+        description = "Read compact CI log evidence for a single job or workflow run. Set include_successful_jobs for successful jobs in a run. Returns test summaries, failure blocks and matching lines.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn ci_logs(&self, Parameters(input): Parameters<CiLogsInput>) -> CallToolResult {
@@ -140,7 +142,37 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Find GitHub Actions workflow runs by full commit SHA with optional event, branch and workflow filters.",
+        description = "List Actions artifacts by repository or run and optional name. Branch and SHA filters apply to each page. Follow nextPage.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn ci_artifacts(
+        &self,
+        Parameters(input): Parameters<CiArtifactsInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(ci_artifacts(input, std::path::Path::new("gh")).await)
+    }
+
+    #[tool(
+        description = "Download an Actions artifact by ID into a new absolute .zip path. Existing files are preserved.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    pub async fn ci_artifact_download(
+        &self,
+        Parameters(input): Parameters<CiArtifactDownloadInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(ci_artifact_download(input, std::path::Path::new("gh")).await)
+    }
+
+    #[tool(
+        description = "Find GitHub Actions workflow runs by full commit SHA or branch with optional event and workflow filters.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn ci_runs(&self, Parameters(input): Parameters<CiRunsInput>) -> CallToolResult {
@@ -149,6 +181,18 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(ci_runs(input).await)
+    }
+
+    #[tool(
+        description = "Read CI progress and verdict for a PR number or Git ref, with optional expected_head_sha. PRs include merge state.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn ci_status(&self, Parameters(input): Parameters<CiStatusInput>) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(ci_status(input).await)
     }
 
     #[tool(

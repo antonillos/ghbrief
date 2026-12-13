@@ -253,9 +253,13 @@ fn is_actions_timestamp(prefix: &[u8]) -> bool {
             }))
 }
 
-fn command_failure(output: &std::process::Output, operation: &str) -> String {
+pub(crate) fn command_failure(output: &std::process::Output, operation: &str) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let hint = if stderr.contains("no such host") {
+    let hint = if stderr.contains("HTTP 403") {
+        "GitHub returned 403 Forbidden. Check permissions and rate limits."
+    } else if stderr.contains("HTTP 404") {
+        "GitHub returned 404 Not Found. The resource may be missing or inaccessible."
+    } else if stderr.contains("no such host") {
         "Check DNS and network access from the ghbrief environment."
     } else if stderr.contains("required scopes") && stderr.contains("['read:project']") {
         "GitHub Projects data requires the read:project scope on the active gh credential."

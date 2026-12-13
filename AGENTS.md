@@ -10,6 +10,13 @@
 - Control CRAP (Change Risk Anti-Patterns, combining cyclomatic complexity $CC^2$ with uncovered branches): pair every non-trivial branching helper with direct automated tests so new or modified functions stay well below CRAP 15 (target < 8).
 - Keep production source under `src/` free of `#[cfg(test)]` modules; place unit and integration test suites in dedicated files under `tests/`.
 
+## Using ghbrief
+
+- Use the shared `ghbrief` skill and the [first-call table](README.md#choose-the-first-call) to select the narrowest call. Check the connected server's tools before relying on a feature in this checkout.
+- Reuse the initial review bundle. Poll `ci_status` with `expected_head_sha` for progress. Reuse known run, attempt, job and artifact IDs. Fetch logs only for evidence gaps.
+- Treat `noChecks` as inconclusive. A failing rollup can still have pending jobs. Verify the intended SHA and check merge policy separately.
+- When changing a tool, keep its MCP description, input schema, README examples and mocked flows consistent. Check the shared skill for affected routing advice.
+
 ## GitHub review snapshots
 
 - When combining PR data from several API calls, pin reads to the same base and head SHAs where possible. If an endpoint reads the current PR by number, recheck both SHAs before returning the combined result.

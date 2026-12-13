@@ -210,6 +210,14 @@ fn extract_verified_pr(
     Ok(pull)
 }
 
+pub fn mergeable_flag(state: &Value) -> Option<bool> {
+    match state.as_str() {
+        Some("MERGEABLE") => Some(true),
+        Some("CONFLICTING") => Some(false),
+        _ => None,
+    }
+}
+
 fn project_pr_sections(
     pull: &mut Map<String, Value>,
     viewer: &str,
@@ -217,6 +225,9 @@ fn project_pr_sections(
 ) -> Result<(), String> {
     if let Some(author) = pull.get_mut("author") {
         normalize_actor_login(author);
+    }
+    if let Some(state) = pull.get("mergeable") {
+        pull.insert("isMergeable".into(), json!(mergeable_flag(state)));
     }
     if let Some(head_commit) = pull.remove("head") {
         let commit = &head_commit["nodes"][0]["commit"];
@@ -336,14 +347,23 @@ pub fn compact_checks(checks: &mut Value) {
         return;
     };
     let mut summary = BTreeMap::<String, usize>::new();
-    nodes.retain(|node| {
+    nodes.retain_mut(|node| {
         if let Some(outcome @ ("SKIPPED" | "SUCCESS")) = completed_check_outcome(node) {
             *summary.entry(outcome.to_owned()).or_default() += 1;
             return false;
         }
+        if let Some(id) = node["detailsUrl"].as_str().and_then(actions_run_id) {
+            node["runId"] = json!(id);
+        }
         true
     });
     checks["contexts"]["summary"] = json!(summary);
+}
+
+fn actions_run_id(url: &str) -> Option<u64> {
+    let path = url.split(['?', '#']).next()?;
+    let (_, tail) = path.split_once("/actions/runs/")?;
+    tail.split('/').next()?.parse().ok()
 }
 
 fn completed_check_outcome(node: &Value) -> Option<&str> {

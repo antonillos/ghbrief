@@ -4,7 +4,28 @@ A local Rust MCP server for compact GitHub pull request review, dispatch, issue 
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
-Call `pr_review_bundle` with `{"owner":"octocat","repo":"example","number":42}`, `pr_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_dispatch_scan` with `{"owner":"octocat","repo":"example"}`, `issue_triage_bundle` with `{"owner":"octocat","repo":"example","number":12}`, `verdict_reconcile` with `{"owner":"octocat","repo":"example","number":42,"expected_login":"octocat"}`, `ci_failures` with `{"owner":"octocat","repo":"example","number":42}`, or `board_scan` with `{"org":"octocat","number":1972,"repository":"example"}`. Set `host` for GitHub Enterprise. Every tool uses the host's active `gh` account and reports it as `viewer` in MCP `structuredContent`. Tools that use GraphQL also verify the account against the GraphQL viewer. Bot logins returned by GraphQL (such as `dependabot`) are normalized to their canonical `<login>[bot]` form. `ci_failures` stays pull-request-scoped; call `ci_logs` with a workflow run id or a job id for runs that are not tied to a PR (push, scheduled, workflow_dispatch).
+## Choose the first call
+
+Use `{"owner":"octocat","repo":"example","number":42}` for a PR or issue. Set `host` for GitHub Enterprise. Successful reads report the active `gh` login as `viewer` in `structuredContent`. GraphQL calls verify it against the API viewer. Bot logins use the canonical `<login>[bot]` form.
+
+| Operation | Tool |
+| --- | --- |
+| Scan open PRs or issues | `pr_dispatch_scan` or `issue_dispatch_scan` |
+| Assess one issue | `issue_triage_bundle` |
+| Screen a project for overlapping work | `board_scan` with `org` and project `number` |
+| Apply an authorized review verdict | `verdict_reconcile` with `expected_login` |
+| Poll CI across the PR head or a Git ref | ghbrief `ci_status` |
+| Read review context and merge state together | ghbrief `pr_review_bundle` |
+| Diagnose failed jobs on a PR head | ghbrief `ci_failures` |
+| Read evidence for a specific job, including a successful one | ghbrief `ci_logs` with `job_id` |
+| Include successful jobs in a run digest | ghbrief `ci_logs` with `workflow_run_id` and `include_successful_jobs: true` |
+| Find runs by commit or branch | ghbrief `ci_runs` with `head_sha`, `branch` or both |
+| Inspect jobs and active steps in a known run | ghbrief `ci_run_status` |
+| List workflow artifacts | ghbrief `ci_artifacts` |
+| Download a ZIP by artifact ID | ghbrief `ci_artifact_download` |
+| Rerun a workflow or inspect raw logs | GitHub MCP when available |
+
+For agent setup, see the [shared ghbrief skill](https://github.com/antonillos/antonillos-skills/blob/HEAD/skills/ghbrief/SKILL.md). Check the connected server's tool list after rebuilding and restarting the client.
 
 For reads covered by a bundle or scan, reuse its response before issuing another GitHub query. Compare ghbrief's `viewer` with the expected account for the repository. When using the GitHub MCP connection, verify its account separately and reuse that verification for subsequent reads in the same session while the host, connection, and expected account stay the same. Reverify if any of them changes, if authentication becomes uncertain, or before publishing through that connection.
 
@@ -12,7 +33,7 @@ For reads covered by a bundle or scan, reuse its response before issuing another
 
 On the initial page, `pr_review_bundle` returns:
 
-- **PR metadata:** number, title, body, URL, state, `isDraft`, `mergeable`, `reviewDecision`, author login, `baseRefName`, `baseRefOid`, `headRefName`, `headRefOid`, and `viewerReactions`.
+- **PR metadata:** number, title, body, URL, state, `isDraft`, `mergeable`, `isMergeable`, `mergeStateStatus`, `reviewDecision`, author login, `baseRefName`, `baseRefOid`, `headRefName`, `headRefOid`, and `viewerReactions`.
 - **`branchComparison`:** `aheadBy`, `behindBy`, `compareStatus` (`ahead`, `behind`, `identical`, or `diverged`), and `mergeBaseSha` against the live base branch tip.
 - **Reviews:** the active viewer's latest submitted review (`viewerReview`) and GitHub Copilot's latest review (`copilotReview`, with reviewed commit SHA).
 - **`viewerComments`:** human PR conversation comments authored by or mentioning the active viewer, quoting/linking prior comments or reviews, or involving Dependabot (excluding automated bot chatter other than Dependabot, single-line slash commands, and bounding minimized comment bodies to 500 characters with `bodyTruncated: true`).
@@ -90,13 +111,37 @@ Same extracted evidence shape as `ci_failures` (summary, failureBlock, errorMatc
 
 Optional on both paths: `error_patterns` (1–10 entries replacing the default set), `log_line_limit` (1000–40000, default 40000) and `error_context_lines` (0–10, default 2). A completed run with no failed jobs reports `message: "No failed jobs found in the workflow run."`; an in-progress run reports that it has not completed yet. When a job's log cannot be downloaded (expired, protected, permission error), the entry stays in `jobs` with `logAvailability: "unavailable"` and the `evidence.error` reason while the rest of the digest proceeds.
 
+## `ci_status`
+
+Poll a pull request's current head with `{"owner":"octocat","repo":"example","number":42}`. Pass `expected_head_sha` to reject a snapshot after the head changes. The response includes `host`, `viewer`, `headSha`, GitHub's `mergeable` and `mergeStateStatus` enums, and the head's combined check rollup.
+
+`checks.completed` and `checks.total` count the check runs and commit statuses already visible to GitHub. `checks.state` is `pending`, `passing`, `failing`, or `noChecks`. A failing rollup can still have outstanding checks. Workflows that have yet to publish checks are outside these counts. Check the merge state separately when deciding whether to merge.
+
+Supply exactly one of `number` or `ref`. A branch, tag or SHA returns commit progress with null merge fields. For PRs, both `ci_status` and the initial `pr_review_bundle` include `isMergeable` (true, false or null while unknown) alongside the merge enums. Retained checks with an Actions run URL include `runId`.
+
+## Actions artifacts
+
+Call `ci_artifacts` with `owner`, `repo` and optionally `name`, for example `crap-reports`. Use `workflow_run_id` for one run or `workflow` (ID or filename) for its latest run matching optional `branch` and `head_sha`. Omit both selectors to search across the repository. The latest run may still be uploading reports.
+
+`limit` sets the page size (1–100, default 30). Branch and SHA filters apply to each returned artifact page using workflow metadata. Follow `nextPage` as `page` even after an empty filtered page. When starting with `workflow`, replace it with the returned `runId` as `workflow_run_id` for subsequent pages. Keep the remaining filters and page size. Counts distinguish API records, fetched artifacts and returned matches.
+
+Call `ci_artifact_download` with `owner`, `repo`, `artifact_id` and an absolute `dest` such as `/tmp/crap-reports.zip`. The server uses the active gh account, checks expiry, streams to a sibling temporary file and checks the byte count and ZIP signature before publishing through a hard link. The destination directory must exist and support hard links. Existing files are preserved. Both tools accept `host` and report `viewer`.
+
+## Follow a PR from push to report
+
+1. Poll `ci_status` with `{"owner":"octocat","repo":"example","number":42}`. On subsequent calls pass the returned `headSha` as `expected_head_sha`. Back off between calls. If the SHA changes, discard the previous progress and confirm the new target.
+2. For a failed PR, inspect `ci_failures`. If a review already identified the relevant `runId`, use it directly. For successful jobs use `ci_logs` with the known `job_id`.
+3. To retrieve a report, call `ci_artifacts` with `{"owner":"octocat","repo":"example","workflow_run_id":123,"name":"crap-reports"}`. Check the returned SHA and expiry. Download the selected artifact with `{"owner":"octocat","repo":"example","artifact_id":456,"dest":"/tmp/pr-42-crap.zip"}`. Artifact listings cover the run across attempts.
+
+A 403 may indicate permissions or rate limits. A 404 can also indicate restricted visibility. Verify the host, account and resource before retrying.
+
 ## CI after a direct push
 
 1. Call `ci_runs` with `owner`, `repo` and the full `head_sha`. Optionally narrow the query with `event: "push"`, `branch` or `workflow` (ID or file name). Follow `nextPage` with the same filters. An empty complete result means no matches are currently visible. After a push, retry with increasing delays until a caller-defined deadline. Multiple results identify separate runs. If `hasMore` is true and `nextPage` is null, GitHub's search limit has been reached.
 2. Call `ci_run_status` with `workflow_run_id: "id/attempt"` from the chosen result and pass its `headSha` as `expected_head_sha`. Each call returns one snapshot, with status, conclusion and any reported active step per job. Poll in the caller until the attempt completes. With only a run ID, each call resolves the latest attempt before reading jobs.
 3. For a failed job, call `ci_logs` with the reported `jobId` as `job_id`, or request evidence for the entire attempt using the same `workflow_run_id`.
 
-Both tools report `host` and `viewer`. Compare the viewer with the expected GitHub login. Status returns up to 300 jobs and reports API, fetched and returned counts plus `jobsHaveMore`.
+These tools report `host` and `viewer`. Compare the viewer with the expected GitHub login. Status returns up to 300 jobs and reports API, fetched and returned counts plus `jobsHaveMore`.
 
 ## `board_scan`
 

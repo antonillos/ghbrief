@@ -15,11 +15,182 @@ const MAX_PAGE: usize = 34;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct CiStatusInput {
+    pub owner: String,
+    pub repo: String,
+    /// Pull request number.
+    pub number: Option<i32>,
+    /// Branch, tag or commit SHA. Mutually exclusive with number.
+    pub r#ref: Option<String>,
+    /// Reject a snapshot whose head differs from this full commit SHA.
+    pub expected_head_sha: Option<String>,
+    pub host: Option<String>,
+}
+
+const STATUS_FIELDS: &str = r#"
+fragment Progress on StatusCheckRollup {
+  commit { oid }
+  state
+  contexts(first: 1) {
+    totalCount
+    checkRunCountsByState { state count }
+    statusContextCountsByState { state count }
+  }
+}
+"#;
+
+const PR_STATUS_QUERY: &str = r#"
+query($owner: String!, $repo: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      headRefOid mergeable mergeStateStatus
+      statusCheckRollup { ...Progress }
+    }
+  }
+}
+"#;
+
+const REF_STATUS_QUERY: &str = r#"
+query($owner: String!, $repo: String!, $ref: String!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    object(expression: $ref) {
+      ... on Commit { ...Snapshot }
+      ... on Tag { target { ... on Commit { ...Snapshot } } }
+    }
+  }
+}
+fragment Snapshot on Commit {
+  headRefOid: oid
+  statusCheckRollup { ...Progress }
+}
+"#;
+
+pub async fn ci_status(input: CiStatusInput) -> Result<Value, String> {
+    ci_status_with_gh(input, Path::new("gh")).await
+}
+
+pub async fn ci_status_with_gh(input: CiStatusInput, gh_bin: &Path) -> Result<Value, String> {
+    let host = normalize_host(input.host.as_deref());
+    validate_repo_target(&input.owner, &input.repo, &host)?;
+    let args = status_args(&input, &host)?;
+    let expected = input
+        .expected_head_sha
+        .as_deref()
+        .map(full_sha)
+        .transpose()?;
+    let viewer = active_login(gh_bin, &host).await?;
+    let response: Value = run_gh(gh_bin, &args, "reading PR CI status").await?;
+    let data = crate::gh::verify_graphql_viewer(&response, &viewer, "reading PR CI status")?;
+    let repository = &data["repository"];
+    let pr = match input.number {
+        Some(_) => &repository["pullRequest"],
+        None => repository["object"]
+            .get("target")
+            .unwrap_or(&repository["object"]),
+    };
+    let sha = full_sha(
+        pr["headRefOid"]
+            .as_str()
+            .ok_or("Missing commit SHA for the requested PR or ref.")?,
+    )?;
+    if expected.is_some_and(|expected| sha != expected) {
+        return Err("Commit SHA did not match expected_head_sha.".into());
+    }
+    Ok(json!({
+        "host": host, "viewer": viewer, "number": input.number, "headSha": sha,
+        "mergeable": pr["mergeable"], "mergeStateStatus": pr["mergeStateStatus"],
+        "isMergeable": crate::review::mergeable_flag(&pr["mergeable"]),
+        "checks": check_progress(&pr["statusCheckRollup"], &sha)?,
+    }))
+}
+
+fn status_args(input: &CiStatusInput, host: &str) -> Result<Vec<String>, String> {
+    let (query, flag, selector) = match (input.number, input.r#ref.as_deref()) {
+        (Some(number), None) if number > 0 => (PR_STATUS_QUERY, "-F", format!("number={number}")),
+        (None, Some(reference)) if !reference.trim().is_empty() => {
+            (REF_STATUS_QUERY, "-f", format!("ref={reference}"))
+        }
+        _ => return Err("Supply either a positive PR number or a non-empty ref.".into()),
+    };
+    Ok(vec![
+        "api".into(),
+        "--hostname".into(),
+        host.into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}{STATUS_FIELDS}"),
+        "-f".into(),
+        format!("owner={}", input.owner),
+        "-f".into(),
+        format!("repo={}", input.repo),
+        flag.into(),
+        selector,
+    ])
+}
+
+fn check_progress(rollup: &Value, sha: &str) -> Result<Value, String> {
+    if rollup.is_null() {
+        return Ok(json!({"state": "noChecks", "rollupState": null, "completed": 0, "total": 0}));
+    }
+    if rollup["commit"]["oid"] != sha {
+        return Err("Status rollup does not belong to the pull request head.".into());
+    }
+    let contexts = &rollup["contexts"];
+    let total = contexts["totalCount"]
+        .as_u64()
+        .ok_or("Missing status context count.")?;
+    let completed = completed_contexts(&contexts["checkRunCountsByState"])
+        + completed_contexts(&contexts["statusContextCountsByState"]);
+    if completed > total {
+        return Err("Completed status context count exceeds the total.".into());
+    }
+    let state = match (total, completed, rollup["state"].as_str()) {
+        (0, _, _) => "noChecks",
+        (_, _, Some("FAILURE" | "ERROR")) => "failing",
+        (total, completed, Some("SUCCESS")) if completed == total => "passing",
+        _ => "pending",
+    };
+    Ok(json!({
+        "state": state, "rollupState": rollup["state"], "completed": completed, "total": total,
+    }))
+}
+
+fn completed_contexts(counts: &Value) -> u64 {
+    counts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            matches!(
+                entry["state"].as_str(),
+                Some(
+                    "ACTION_REQUIRED"
+                        | "CANCELLED"
+                        | "COMPLETED"
+                        | "ERROR"
+                        | "FAILURE"
+                        | "NEUTRAL"
+                        | "SKIPPED"
+                        | "STALE"
+                        | "STARTUP_FAILURE"
+                        | "SUCCESS"
+                        | "TIMED_OUT"
+                )
+            )
+        })
+        .filter_map(|entry| entry["count"].as_u64())
+        .sum()
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CiRunsInput {
     pub owner: String,
     pub repo: String,
     /// Full 40-character commit SHA.
-    pub head_sha: String,
+    pub head_sha: Option<String>,
     pub event: Option<String>,
     pub branch: Option<String>,
     /// Workflow ID or file name, such as ci.yml.
@@ -47,12 +218,20 @@ pub async fn ci_runs(input: CiRunsInput) -> Result<Value, String> {
 pub async fn ci_runs_with_gh(input: CiRunsInput, gh_bin: &Path) -> Result<Value, String> {
     let host = normalize_host(input.host.as_deref());
     validate_repo_target(&input.owner, &input.repo, &host)?;
-    let sha = full_sha(&input.head_sha)?;
+    let sha = input.head_sha.as_deref().map(full_sha).transpose()?;
+    if sha.is_none()
+        && input
+            .branch
+            .as_deref()
+            .is_none_or(|branch| branch.trim().is_empty())
+    {
+        return Err("Supply head_sha or branch.".into());
+    }
     let page = input.page.unwrap_or(1);
-    let args = discovery_args(&input, &host, &sha, page)?;
+    let args = discovery_args(&input, &host, sha.as_deref(), page)?;
     let viewer = active_login(gh_bin, &host).await?;
     let listing = run_gh(gh_bin, &args, "listing workflow runs").await?;
-    discovery_reply(&input, &listing, &host, &viewer, &sha, page)
+    discovery_reply(&input, &listing, &host, &viewer, sha.as_deref(), page)
 }
 
 fn full_sha(sha: &str) -> Result<String, String> {
@@ -65,7 +244,7 @@ fn full_sha(sha: &str) -> Result<String, String> {
 fn discovery_args(
     input: &CiRunsInput,
     host: &str,
-    sha: &str,
+    sha: Option<&str>,
     page: usize,
 ) -> Result<Vec<String>, String> {
     if !(1..=MAX_PAGE).contains(&page) {
@@ -82,13 +261,16 @@ fn discovery_args(
             "repos/{}/{}/actions/{workflow_path}runs",
             input.owner, input.repo
         ),
-        "-f".into(),
-        format!("head_sha={sha}"),
+    ];
+    if let Some(sha) = sha {
+        args.extend(["-f".into(), format!("head_sha={sha}")]);
+    }
+    args.extend([
         "-f".into(),
         format!("per_page={PAGE_SIZE}"),
         "-f".into(),
         format!("page={page}"),
-    ];
+    ]);
     for (key, value) in [("event", &input.event), ("branch", &input.branch)] {
         if let Some(value) = value {
             args.extend(["-f".into(), format!("{key}={value}")]);
@@ -97,7 +279,7 @@ fn discovery_args(
     Ok(args)
 }
 
-fn workflow_path(workflow: Option<&str>) -> Result<String, String> {
+pub(crate) fn workflow_path(workflow: Option<&str>) -> Result<String, String> {
     let Some(workflow) = workflow else {
         return Ok(String::new());
     };
@@ -112,7 +294,7 @@ fn discovery_reply(
     listing: &Value,
     host: &str,
     viewer: &str,
-    sha: &str,
+    sha: Option<&str>,
     page: usize,
 ) -> Result<Value, String> {
     let records = listing["workflow_runs"]
@@ -145,8 +327,8 @@ fn discovery_reply(
     }))
 }
 
-fn matches_run(input: &CiRunsInput, run: &Value, sha: &str) -> bool {
-    run["head_sha"] == sha
+fn matches_run(input: &CiRunsInput, run: &Value, sha: Option<&str>) -> bool {
+    sha.is_none_or(|sha| run["head_sha"] == sha)
         && input
             .event
             .as_ref()

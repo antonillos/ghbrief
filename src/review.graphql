@@ -9,7 +9,7 @@ query(
     pullRequest(number: $number) {
       headRefOid
       ... @include(if: $initial) {
-        number title body url state isDraft mergeable reviewDecision
+        number title body url state isDraft mergeable mergeStateStatus reviewDecision
         author { __typename login }
         viewerReactions: reactionGroups { content viewerHasReacted }
         baseRefName baseRefOid headRefName
