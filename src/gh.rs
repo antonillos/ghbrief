@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap, ffi::OsStr, io::ErrorKind, path::Path, process::Stdio, time::Duration,
 };
 
+use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{process::Command, time::timeout};
@@ -18,6 +19,32 @@ struct Account {
     active: bool,
     login: String,
     error: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WhoamiInput {
+    /// GitHub hostname. Defaults to github.com.
+    pub host: Option<String>,
+}
+
+pub async fn whoami_with_gh(input: WhoamiInput, gh_bin: &Path) -> Result<Value, String> {
+    let host = normalize_host(input.host.as_deref());
+    if !is_valid_hostname(&host) {
+        return Err("Supply a valid GitHub hostname.".into());
+    }
+    let login = active_login(gh_bin, &host).await?;
+    let args = [
+        "api",
+        "graphql",
+        "--hostname",
+        &host,
+        "-f",
+        "query={ viewer { login } }",
+    ];
+    let response: Value = run_gh(gh_bin, &args, "reading GitHub API identity").await?;
+    verify_graphql_viewer(&response, &login, "reading GitHub API identity")?;
+    Ok(json!({ "host": host, "viewer": login }))
 }
 
 pub fn normalize_host(host: Option<&str>) -> String {

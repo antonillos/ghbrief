@@ -8,6 +8,7 @@ use std::{
 };
 
 use ghbrief::ci_runs::{ci_run_status_with_gh, ci_runs_with_gh};
+use ghbrief::gh::{WhoamiInput, whoami_with_gh};
 use serde_json::{Value, json};
 
 const SHA: &str = "6f4ad1bd64e436727c519daf962452c3022e7ce9";
@@ -45,6 +46,38 @@ impl Drop for Mock {
     }
 }
 
+#[tokio::test]
+async fn whoami_verifies_the_api_viewer_against_the_active_login() {
+    let mock = Mock::new(
+        r#"*"graphql --hostname github.com -f query={ viewer { login } }") echo '{"data":{"viewer":{"login":"antonillos"}}}' ;;"#,
+    );
+    let identity = whoami_with_gh(WhoamiInput { host: None }, &mock.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        identity,
+        json!({"host":"github.com", "viewer":"antonillos"})
+    );
+
+    let mismatch = Mock::new(
+        r#"*"graphql --hostname github.com -f query={ viewer { login } }") echo '{"data":{"viewer":{"login":"other"}}}' ;;"#,
+    );
+    let error = whoami_with_gh(WhoamiInput { host: None }, &mismatch.0)
+        .await
+        .unwrap_err();
+    assert!(error.contains("identity differs"));
+
+    let invalid = whoami_with_gh(
+        WhoamiInput {
+            host: Some("--bad-host".into()),
+        },
+        &mock.0,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid, "Supply a valid GitHub hostname.");
+}
+
 fn run(id: i64, sha: &str) -> Value {
     json!({"id": id, "head_sha": sha, "head_branch": "main", "event": "push",
         "run_attempt": 1, "status": "in_progress", "html_url": "https://example.com/run"})
@@ -52,16 +85,35 @@ fn run(id: i64, sha: &str) -> Value {
 
 #[tokio::test]
 async fn discovery_checks_exact_sha_and_reports_page_boundaries() {
-    let first = json!({"total_count": 31, "workflow_runs": [run(49034202871, SHA), run(2, OTHER)]});
-    let last = json!({"total_count": 31, "workflow_runs": [run(3, SHA), run(4, SHA)]});
+    let mut pull_request_run = run(49034202871, SHA);
+    pull_request_run["event"] = json!("pull_request");
+    pull_request_run["status"] = json!("completed");
+    pull_request_run["conclusion"] = json!("success");
+    let mut startup_failure = run(5, SHA);
+    startup_failure["event"] = json!("pull_request_target");
+    startup_failure["status"] = json!("completed");
+    startup_failure["conclusion"] = json!("startup_failure");
+    let mut other_head = pull_request_run.clone();
+    other_head["id"] = json!(2);
+    other_head["head_sha"] = json!(OTHER);
+    let first = json!({
+        "total_count": 31,
+        "workflow_runs": [pull_request_run.clone(), other_head, startup_failure]
+    });
+    let mut second_pull_request_run = pull_request_run.clone();
+    second_pull_request_run["id"] = json!(4);
+    let last = json!({
+        "total_count": 31,
+        "workflow_runs": [pull_request_run, second_pull_request_run]
+    });
     let mock = Mock::new(&format!(
         r#"
-      *"GET repos/antonillos/cargo-mcp/actions/workflows/ci.yml/runs -f head_sha={SHA} -f per_page=30 -f page=1 -f event=push -f branch=main") echo '{first}' ;;
-      *" -f page=2 -f event=push -f branch=main") echo '{last}' ;;
+      *"GET repos/antonillos/cargo-mcp/actions/workflows/ci.yml/runs -f head_sha={SHA} -f per_page=30 -f page=1 -f event=pull_request -f branch=main") echo '{first}' ;;
+      *" -f page=2 -f event=pull_request -f branch=main") echo '{last}' ;;
     "#
     ));
     let mut args = json!({"owner":"antonillos", "repo":"cargo-mcp", "head_sha":SHA,
-        "workflow":"ci.yml", "event":"push", "branch":"main"});
+        "workflow":"ci.yml", "event":"pull_request", "branch":"main"});
     let first = ci_runs_with_gh(serde_json::from_value(args.clone()).unwrap(), &mock.0)
         .await
         .unwrap();

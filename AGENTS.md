@@ -13,6 +13,8 @@
 ## Using ghbrief
 
 - Use the shared `ghbrief` skill and the [first-call table](README.md#choose-the-first-call) to select the narrowest call. Check the connected server's tools before relying on a feature in this checkout.
+- Use `whoami` to verify the API account. For Git remotes using SSH, verify SSH separately with the host alias from the remote.
+- GitHub access is read-only except for authorized `verdict_reconcile` updates. Use GitHub MCP for other authorized writes, with `gh` as the documented fallback.
 - Reuse the initial review bundle. Poll `ci_status` with `expected_head_sha` for progress. Reuse known run, attempt, job and artifact IDs. Fetch logs only for evidence gaps.
 - Treat `noChecks` as inconclusive. A failing rollup can still have pending jobs. Verify the intended SHA and check merge policy separately.
 - When changing a tool, keep its MCP description, input schema, README examples and mocked flows consistent. Check the shared skill for affected routing advice.

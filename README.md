@@ -4,12 +4,15 @@ A local Rust MCP server for compact GitHub pull request review, dispatch, issue 
 
 Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
 
+GitHub access is read-only except for `verdict_reconcile`, which synchronizes review-status reactions and updates the visibility of superseded verdict comments. Use GitHub MCP for other authorized writes, such as editing issues, posting comments or opening PRs. Use `gh` as a fallback when GitHub MCP cannot perform the operation. Verify the account before any write.
+
 ## Choose the first call
 
 Use `{"owner":"octocat","repo":"example","number":42}` for a PR or issue. Set `host` for GitHub Enterprise. Successful reads report the active `gh` login as `viewer` in `structuredContent`. GraphQL calls verify it against the API viewer. Bot logins use the canonical `<login>[bot]` form.
 
 | Operation | Tool |
 | --- | --- |
+| Verify the active GitHub API account | ghbrief `whoami` with optional `host` |
 | Scan open PRs or issues | `pr_dispatch_scan` or `issue_dispatch_scan` |
 | Assess one issue | `issue_triage_bundle` |
 | Screen a project for overlapping work | `board_scan` with `org` and project `number` |
@@ -19,7 +22,7 @@ Use `{"owner":"octocat","repo":"example","number":42}` for a PR or issue. Set `h
 | Diagnose failed jobs on a PR head | ghbrief `ci_failures` |
 | Read evidence for a specific job, including a successful one | ghbrief `ci_logs` with `job_id` |
 | Include successful jobs in a run digest | ghbrief `ci_logs` with `workflow_run_id` and `include_successful_jobs: true` |
-| Find runs by commit or branch | ghbrief `ci_runs` with `head_sha`, `branch` or both |
+| Find runs by commit or branch | ghbrief `ci_runs` with `head_sha` or `branch` and optional `event` and `workflow` |
 | Inspect jobs and active steps in a known run | ghbrief `ci_run_status` |
 | List workflow artifacts | ghbrief `ci_artifacts` |
 | Download a ZIP by artifact ID | ghbrief `ci_artifact_download` |
@@ -29,7 +32,15 @@ For agent setup, see the [shared ghbrief skill](https://github.com/antonillos/an
 
 For reads covered by a bundle or scan, reuse its response before issuing another GitHub query. Compare ghbrief's `viewer` with the expected account for the repository. When using the GitHub MCP connection, verify its account separately and reuse that verification for subsequent reads in the same session while the host, connection, and expected account stay the same. Reverify if any of them changes, if authentication becomes uncertain, or before publishing through that connection.
 
+## Verify the account
+
+Call `whoami` with `{}` for GitHub.com or with `{"host":"github.example.com"}` for GitHub Enterprise. Compare the returned `viewer` with the expected login. The tool checks the active `gh` account against GitHub's API viewer without requiring a repository. For an older server without `whoami`, check `gh auth status --active --hostname github.com`.
+
+For a Git remote using SSH, run `ssh -T git@github.com` or use the SSH host alias from the remote. Compare the login in GitHub's greeting with the expected SSH account. GitHub returns exit code 1 after successful authentication because it does not offer shell access. The SSH login and the API login are separate checks.
+
 ## `pr_review_bundle`
+
+Every page includes the top-level `viewerPermission` from GitHub GraphQL (for example `READ`, or `null` if unavailable). Read it alongside `viewer` to diagnose repository access. This field describes repository permission. Token scope and endpoint restrictions can still affect individual calls.
 
 On the initial page, `pr_review_bundle` returns:
 
@@ -91,6 +102,8 @@ Idempotently reconciles review-status reactions and superseded verdict comment v
 
 ## `ci_failures`
 
+Workflow runs that conclude with `startup_failure` before producing any job checks are outside this job-based result. An empty `failingJobs` list can coexist with a workflow startup failure. Use `ci_runs` on the same head SHA and inspect each run's `conclusion` to find these cases.
+
 Pull request scoped. Replaces the check-run hunting and full tail dumps of failed CI jobs with one call. Groups head-commit checks, selects jobs whose latest attempt failed (including completed suites whose aggregated check carries the suite `FAILURE`), and downloads only those jobs' logs, extracting evidence inside the binary (never the full log into the chat):
 
 - **`failingJobs`:** check runs grouped by source and job name, newest attempts first (`attempts`, default 3). The source is the workflow when available, with the check suite or integration as fallbacks. Each run includes `conclusion`, `status`, `completedAt`, `workflowRunId`, `runAttempt`, and `suiteConclusion`.
@@ -142,6 +155,12 @@ A 403 may indicate permissions or rate limits. A 404 can also indicate restricte
 3. For a failed job, call `ci_logs` with the reported `jobId` as `job_id`, or request evidence for the entire attempt using the same `workflow_run_id`.
 
 These tools report `host` and `viewer`. Compare the viewer with the expected GitHub login. Status returns up to 300 jobs and reports API, fetched and returned counts plus `jobsHaveMore`.
+
+For PR workflow discovery, combine the full `head_sha`, `event: "pull_request"` and a workflow ID or filename, for example `{"owner":"octocat","repo":"example","head_sha":"0123456789abcdef0123456789abcdef01234567","event":"pull_request","workflow":"ci.yml"}`. The event filter excludes `pull_request_target` runs. Inspect each returned `conclusion` for `startup_failure` and follow `nextPage` to check for additional matches. If multiple runs match, use the relevant check's `runId` when available.
+
+### makevn feedback coverage
+
+The makevn feedback exercise did not test `board_scan` or `verdict_reconcile`. It had no ProjectV2 board or verdicts to reconcile.
 
 ## `board_scan`
 

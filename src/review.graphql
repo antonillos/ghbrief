@@ -6,6 +6,7 @@ query(
 ) {
   viewer { login }
   repository(owner: $owner, name: $repo) {
+    viewerPermission
     pullRequest(number: $number) {
       headRefOid
       ... @include(if: $initial) {

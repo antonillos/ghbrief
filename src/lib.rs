@@ -17,6 +17,7 @@ use ci_artifacts::{CiArtifactDownloadInput, CiArtifactsInput, ci_artifact_downlo
 use ci_logs::{CiLogsInput, ci_logs};
 use ci_runs::{CiRunStatusInput, CiRunsInput, CiStatusInput, ci_run_status, ci_runs, ci_status};
 use dispatch::{DispatchScanInput, dispatch_scan};
+use gh::{WhoamiInput, whoami_with_gh};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
@@ -55,7 +56,19 @@ impl Ghbrief {
 #[tool_router(server_handler)]
 impl Ghbrief {
     #[tool(
-        description = "Read PR metadata, checks, linked issues and review threads, plus the changed-file list and a compacted unified diff on the initial page. Each section exposes a cursor when more entries exist.",
+        description = "Verify the active GitHub CLI account against the API viewer without a repository. Returns host and viewer.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn whoami(&self, Parameters(input): Parameters<WhoamiInput>) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        into_tool_result(whoami_with_gh(input, std::path::Path::new("gh")).await)
+    }
+
+    #[tool(
+        description = "Read PR metadata, viewer repository permission, checks, linked issues and review threads, plus the changed-file list and a compacted unified diff on the initial page. Each section exposes a cursor when more entries exist.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn pr_review_bundle(
@@ -115,7 +128,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Read failing CI jobs on a pull request head with extracted log evidence: final test summary, delimited failure block and error signature matches with context.",
+        description = "Read failing CI jobs on a pull request head with extracted log evidence: final test summary, delimited failure block and error signature matches with context. Workflow startup failures without job checks are outside this result.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn ci_failures(
@@ -172,7 +185,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Find GitHub Actions workflow runs by full commit SHA or branch with optional event and workflow filters.",
+        description = "Find GitHub Actions workflow runs by full commit SHA or branch with combinable event and workflow filters.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn ci_runs(&self, Parameters(input): Parameters<CiRunsInput>) -> CallToolResult {

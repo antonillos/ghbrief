@@ -165,6 +165,7 @@ mod unix_cli_tests {
             "data": {
                 "viewer": { "login": "reviewer-user" },
                 "repository": {
+                    "viewerPermission": "READ",
                     "pullRequest": {
                         "number": 7,
                         "title": "Add caching layer",
@@ -224,6 +225,7 @@ mod unix_cli_tests {
         let _ = fs::remove_dir_all(dir);
 
         assert_eq!(result["viewer"], "reviewer-user");
+        assert_eq!(result["viewerPermission"], "READ");
         let pr = &result["pullRequest"];
         assert_eq!(pr["branchComparison"]["compareStatus"], "ahead");
         assert_eq!(pr["branchComparison"]["behindBy"], 0);

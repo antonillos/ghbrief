@@ -191,6 +191,7 @@ pub struct CiRunsInput {
     pub repo: String,
     /// Full 40-character commit SHA.
     pub head_sha: Option<String>,
+    /// Triggering event, such as pull_request. Combines with SHA, branch and workflow filters.
     pub event: Option<String>,
     pub branch: Option<String>,
     /// Workflow ID or file name, such as ci.yml.

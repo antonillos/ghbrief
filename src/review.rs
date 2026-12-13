@@ -105,7 +105,12 @@ pub async fn review_bundle_with_gh(input: ReviewInput, gh_bin: &Path) -> Result<
         .await?;
     }
 
-    Ok(json!({ "host": host, "viewer": login, "pullRequest": pull }))
+    Ok(json!({
+        "host": host,
+        "viewer": login,
+        "viewerPermission": response["data"]["repository"]["viewerPermission"],
+        "pullRequest": pull,
+    }))
 }
 
 /// Attach the initial-page-only REST sections. Each one degrades to an
