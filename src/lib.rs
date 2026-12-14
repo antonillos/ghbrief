@@ -1,4 +1,5 @@
 pub mod board;
+pub mod checkout;
 pub mod ci;
 pub mod ci_artifacts;
 pub mod ci_logs;
@@ -12,6 +13,9 @@ pub mod scan;
 pub mod triage;
 
 use board::{BoardScanInput, board_scan};
+use checkout::{
+    CheckoutPreflightConfig, CheckoutPreflightInput, checkout_preflight as run_checkout_preflight,
+};
 use ci::{CiFailuresInput, ci_failures};
 use ci_artifacts::{CiArtifactDownloadInput, CiArtifactsInput, ci_artifact_download, ci_artifacts};
 use ci_logs::{CiLogsInput, ci_logs};
@@ -65,6 +69,21 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(whoami_with_gh(input, std::path::Path::new("gh")).await)
+    }
+
+    #[tool(
+        description = "Verify an authorized Git checkout, its effective GitHub fetch remote, active gh/API identity, and SSH identity when the remote uses SSH.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    pub async fn checkout_preflight(
+        &self,
+        Parameters(input): Parameters<CheckoutPreflightInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        checkout_preflight_from_env(input).await
     }
 
     #[tool(
@@ -260,6 +279,26 @@ impl Ghbrief {
             }
             result => into_tool_result(result),
         }
+    }
+}
+
+async fn checkout_preflight_from_env(input: CheckoutPreflightInput) -> CallToolResult {
+    checkout_preflight_result(run_checkout_preflight_from_env(input).await)
+}
+
+async fn run_checkout_preflight_from_env(
+    input: CheckoutPreflightInput,
+) -> Result<serde_json::Value, checkout::CheckoutPreflightError> {
+    let config = CheckoutPreflightConfig::from_env()?;
+    run_checkout_preflight(input, &config).await
+}
+
+fn checkout_preflight_result(
+    result: Result<serde_json::Value, checkout::CheckoutPreflightError>,
+) -> CallToolResult {
+    match result {
+        Ok(value) => CallToolResult::structured(value),
+        Err(error) => CallToolResult::structured_error(error.as_value()),
     }
 }
 

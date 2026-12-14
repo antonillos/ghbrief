@@ -13,6 +13,7 @@ Use `{"owner":"octocat","repo":"example","number":42}` for a PR or issue. Set `h
 | Operation | Tool |
 | --- | --- |
 | Verify the active GitHub API account | ghbrief `whoami` with optional `host` |
+| Verify an authorized local checkout before scheduled dispatch | `checkout_preflight` with checkout path, expected host and login |
 | Scan open PRs or issues | `pr_dispatch_scan` or `issue_dispatch_scan` |
 | Assess one issue | `issue_triage_bundle` |
 | Screen a project for overlapping work | `board_scan` with `org` and project `number` |
@@ -37,6 +38,74 @@ For reads covered by a bundle or scan, reuse its response before issuing another
 Call `whoami` with `{}` for GitHub.com or with `{"host":"github.example.com"}` for GitHub Enterprise. Compare the returned `viewer` with the expected login. The tool checks the active `gh` account against GitHub's API viewer without requiring a repository. For an older server without `whoami`, check `gh auth status --active --hostname github.com`.
 
 For a Git remote using SSH, run `ssh -T git@github.com` or use the SSH host alias from the remote. Compare the login in GitHub's greeting with the expected SSH account. GitHub returns exit code 1 after successful authentication because it does not offer shell access. The SSH login and the API login are separate checks.
+
+For MCP-only dispatch, `whoami` checks the active `gh` login in the **ghbrief server environment** against the GitHub API viewer. Verify the official GitHub MCP connection separately with `get_me`. Neither check establishes the checkout root, effective fetch remote, Git common directory, SSH identity, or exclusive dispatch lock. If the dispatcher requires any of those checks and cannot verify it with an authorized tool, stop before calling `pr_dispatch_scan`; do not open a shell as a fallback in an MCP-only profile.
+
+## `checkout_preflight`
+
+`checkout_preflight` is a read-only MCP preflight for a local checkout. The server must be launched with `GHBRIEF_ALLOWED_CHECKOUT_ROOTS` set to one or more existing absolute directories (separated with the platform path separator). The expected host is restricted to `github.com` by default; configure `GHBRIEF_ALLOWED_GITHUB_HOSTS` as a comma-separated hostname allowlist for GitHub Enterprise. The input cannot grant itself access: the requested checkout, canonical Git root and canonical Git common directory must all remain under an authorized root. Missing, inaccessible or unconfigured roots fail closed.
+
+Input example:
+
+```json
+{
+  "checkout_path": "/absolute/authorized-root/app-icbcmed",
+  "expected_host": "github.com",
+  "expected_login": "antonio-soft-itx"
+}
+```
+
+A successful structured result has this shape (the actual paths and remote fields are derived from the checkout):
+
+```json
+{
+  "status": "verified",
+  "checkout": {
+    "canonicalCheckoutPath": "/authorized/worktree",
+    "gitRoot": "/authorized/worktree",
+    "gitCommonDir": "/authorized/main/.git"
+  },
+  "remote": {
+    "name": "origin",
+    "fetchUrl": "ssh://git@github-work/inditex/app-icbcmed.git",
+    "transport": "ssh",
+    "configuredHost": "github-work",
+    "effectiveHost": "github.com",
+    "owner": "inditex",
+    "repo": "app-icbcmed"
+  },
+  "githubIdentity": {
+    "host": "github.com",
+    "activeGhLogin": "antonio-soft-itx",
+    "apiViewer": "antonio-soft-itx",
+    "expectedLogin": "antonio-soft-itx",
+    "matchesExpected": true
+  },
+  "sshIdentity": {
+    "status": "verified",
+    "configuredAlias": "github-work",
+    "effectiveHost": "github.com",
+    "authenticatedLogin": "antonio-soft-itx",
+    "expectedLogin": "antonio-soft-itx",
+    "matchesExpected": true,
+    "exitCode": 1,
+    "strictHostKeyChecking": "yes",
+    "promptsDisabled": true
+  }
+}
+```
+
+Failures use MCP `structured_error` content `{code, message, evidence}`; raw command output is never included. For HTTPS remotes, `sshIdentity.status` is `not_required`.
+
+The operation uses fixed, non-interactive `git`, `gh` and (for SSH remotes) `ssh` invocations; it does not accept a command or shell text. It reads the effective fetch URL using Git, preferring `origin`; without `origin`, exactly one GitHub fetch remote must match `expected_host`. It supports HTTPS, `ssh://` and scp-style SSH URLs, resolves SSH aliases with `ssh -G`, and verifies the actual GitHub SSH greeting with `ssh -T`. SSH authentication uses batch mode and `StrictHostKeyChecking=yes`; acceptance requires OpenSSH exit status 1 plus the exact GitHub authentication greeting on stdout (a greeting on stderr or with another status is rejected). It never accepts new host keys or returns raw process output, URLs containing credentials, key material or SSH configuration contents. Alias resolution and authentication use the same validated SSH-config snapshot passed through `/dev/stdin`, without writing a temporary config file; servers without that mechanism return a structured unsupported error. `SendEnv` and `SetEnv` directives are removed from the snapshot so no client environment values are forwarded. Custom Git SSH commands/variants and SSH configurations using `Include`, `Match`, command hooks, proxy commands/jumps or provider-loading directives are rejected as not safely verifiable.
+
+The result reports canonical checkout paths, selected remote identity, effective host, active `gh` login, GraphQL API viewer and (for SSH) the authenticated login. `whoami` keeps its existing `{host, viewer}` result shape. A dispatcher must verify the official GitHub MCP connection separately with `get_me`; it must require `checkout_preflight.status == "verified"` before `pr_dispatch_scan` and stop on every structured error. This tool does not acquire a dispatch lock or verify session capacity.
+
+Example flow for the scheduled dispatcher:
+
+1. Verify the ghbrief account with `whoami` and the separate GitHub MCP account with `get_me`.
+2. Call `checkout_preflight` with the authorized checkout path, expected host and expected login.
+3. Independently acquire and verify the dispatcher’s exclusive lock and session capacity with the authorized orchestration mechanism; `checkout_preflight` does neither. Call `pr_dispatch_scan` only when the preflight result is `verified`, the lock is held, and capacity is confirmed. Never infer checkout, SSH, lock or capacity evidence from API identity.
 
 ## `pr_review_bundle`
 

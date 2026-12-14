@@ -28,23 +28,125 @@ pub struct WhoamiInput {
     pub host: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedGhIdentity {
+    pub host: String,
+    pub active_login: String,
+    pub api_viewer: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhIdentityError {
+    pub code: &'static str,
+    pub message: String,
+    pub host: String,
+    pub active_login: Option<String>,
+    pub api_viewer: Option<String>,
+}
+
 pub async fn whoami_with_gh(input: WhoamiInput, gh_bin: &Path) -> Result<Value, String> {
+    let identity = verify_gh_identity(input, gh_bin)
+        .await
+        .map_err(|error| error.message)?;
+    Ok(json!({ "host": identity.host, "viewer": identity.api_viewer }))
+}
+
+pub async fn verify_gh_identity(
+    input: WhoamiInput,
+    gh_bin: &Path,
+) -> Result<VerifiedGhIdentity, GhIdentityError> {
     let host = normalize_host(input.host.as_deref());
     if !is_valid_hostname(&host) {
-        return Err("Supply a valid GitHub hostname.".into());
+        return Err(identity_error(
+            "invalid_github_host",
+            "Supply a valid GitHub hostname.",
+            host,
+            None,
+            None,
+        ));
     }
-    let login = active_login(gh_bin, &host).await?;
+    let active_login = active_login(gh_bin, &host).await.map_err(|message| {
+        identity_error("gh_identity_unverified", message, host.clone(), None, None)
+    })?;
+    let api_viewer = verify_api_viewer(gh_bin, &host, &active_login).await?;
+    Ok(VerifiedGhIdentity {
+        host,
+        active_login,
+        api_viewer,
+    })
+}
+
+async fn verify_api_viewer(
+    gh_bin: &Path,
+    host: &str,
+    active_login: &str,
+) -> Result<String, GhIdentityError> {
     let args = [
         "api",
         "graphql",
         "--hostname",
-        &host,
+        host,
         "-f",
         "query={ viewer { login } }",
     ];
-    let response: Value = run_gh(gh_bin, &args, "reading GitHub API identity").await?;
-    verify_graphql_viewer(&response, &login, "reading GitHub API identity")?;
-    Ok(json!({ "host": host, "viewer": login }))
+    let response: Value = run_gh(gh_bin, &args, "reading GitHub API identity")
+        .await
+        .map_err(|message| {
+            identity_error(
+                "github_api_unavailable",
+                message,
+                host.to_owned(),
+                Some(active_login.to_owned()),
+                None,
+            )
+        })?;
+    if response["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        return Err(identity_error(
+            "github_api_unavailable",
+            "GitHub returned GraphQL errors while reading GitHub API identity. Check repository permissions and any continuation cursor.",
+            host.to_owned(),
+            Some(active_login.to_owned()),
+            None,
+        ));
+    }
+    let Some(api_viewer) = response["data"]["viewer"]["login"].as_str() else {
+        return Err(identity_error(
+            "github_api_identity_unverified",
+            "GitHub API identity differs from the active gh account or could not be verified.",
+            host.to_owned(),
+            Some(active_login.to_owned()),
+            None,
+        ));
+    };
+    if !api_viewer.eq_ignore_ascii_case(active_login) {
+        return Err(identity_error(
+            "active_gh_api_identity_mismatch",
+            "GitHub API identity differs from the active gh account or could not be verified.",
+            host.to_owned(),
+            Some(active_login.to_owned()),
+            Some(api_viewer.to_owned()),
+        ));
+    }
+    Ok(api_viewer.to_owned())
+}
+
+fn identity_error(
+    code: &'static str,
+    message: impl Into<String>,
+    host: String,
+    active_login: Option<String>,
+    api_viewer: Option<String>,
+) -> GhIdentityError {
+    GhIdentityError {
+        code,
+        message: message.into(),
+        host,
+        active_login,
+        api_viewer,
+    }
 }
 
 pub fn normalize_host(host: Option<&str>) -> String {
