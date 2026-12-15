@@ -5,6 +5,7 @@ pub mod ci_artifacts;
 pub mod ci_logs;
 pub mod ci_runs;
 pub mod dispatch;
+pub mod dispatch_lock;
 pub mod gh;
 pub mod reconcile;
 pub mod review;
@@ -21,6 +22,7 @@ use ci_artifacts::{CiArtifactDownloadInput, CiArtifactsInput, ci_artifact_downlo
 use ci_logs::{CiLogsInput, ci_logs};
 use ci_runs::{CiRunStatusInput, CiRunsInput, CiStatusInput, ci_run_status, ci_runs, ci_status};
 use dispatch::{DispatchScanInput, dispatch_scan};
+use dispatch_lock::{DispatchLockInput, dispatch_lock};
 use gh::{WhoamiInput, whoami_with_gh};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
@@ -72,8 +74,8 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Verify an authorized Git checkout, its effective GitHub fetch remote, active gh/API identity, and SSH identity when the remote uses SSH.",
-        annotations(read_only_hint = true, destructive_hint = false)
+        description = "Verify an authorized checkout and GitHub identities. SSH system mode uses trusted OpenSSH configuration: Match exec, proxy and local commands can execute, and the agent or keychain can be affected.",
+        annotations(read_only_hint = false)
     )]
     pub async fn checkout_preflight(
         &self,
@@ -114,6 +116,28 @@ impl Ghbrief {
             Err(err) => return err,
         };
         into_tool_result(dispatch_scan(input).await)
+    }
+
+    #[tool(
+        description = "Acquire, inspect, bind a reviewer to, persistently begin creation once, or explicitly release a persistent per-repository serial dispatcher lock. Requires checkout preflight; release and cancellation require caller confirmation; ghbrief never verifies OpenChamber.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn dispatch_lock(
+        &self,
+        Parameters(input): Parameters<DispatchLockInput>,
+    ) -> CallToolResult {
+        let _permit = match self.acquire_or_error("Too many concurrent requests. Retry shortly.") {
+            Ok(permit) => permit,
+            Err(err) => return err,
+        };
+        match dispatch_lock(input).await {
+            Ok(value) => CallToolResult::structured(value),
+            Err(message) => CallToolResult::structured_error(json!({ "message": message })),
+        }
     }
 
     #[tool(

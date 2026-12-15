@@ -130,6 +130,8 @@ case " $* " in *" -F /dev/stdin "*) ;; *) exit 75 ;; esac
 case "$config" in *"Host {configured_host}"*"HostName {configured_hostname}"*"User git"*) ;; *) exit 76 ;; esac
 case "$config" in *"GITHUB_TOKEN"*|*"API_TOKEN"*) exit 77 ;; esac
 case " $* " in *" git@{configured_host} "*) ;; *) exit 74 ;; esac
+case " $* " in *" AddKeysToAgent=no "*) ;; *) exit 78 ;; esac
+case " $* " in *" IgnoreUnknown=UseKeychain "*" UseKeychain=no "*) ;; *) exit 79 ;; esac
 case " $* " in
   *" -G "*) printf '%s\n' 'hostname {resolved_hostname}' 'user {resolved_user}'; exit 0 ;;
 esac
@@ -273,6 +275,7 @@ async fn mcp_wrapper_returns_structured_error_for_invalid_request() {
             checkout_path: "/does/not/matter".to_owned(),
             expected_host: "invalid host".to_owned(),
             expected_login: EXPECTED_LOGIN.to_owned(),
+            ssh_config_mode: Default::default(),
         }))
         .await;
 
@@ -346,7 +349,178 @@ fn input(checkout: &Path) -> CheckoutPreflightInput {
         checkout_path: checkout.to_string_lossy().into_owned(),
         expected_host: EXPECTED_HOST.to_owned(),
         expected_login: EXPECTED_LOGIN.to_owned(),
+        ssh_config_mode: Default::default(),
     }
+}
+
+#[test]
+fn checkout_preflight_metadata_warns_about_system_side_effects() {
+    use std::io::{BufRead, BufReader};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ghbrief"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"metadata-test","version":"1"}}})).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut response = String::new();
+    let tools = loop {
+        response.clear();
+        assert_ne!(
+            reader.read_line(&mut response).unwrap(),
+            0,
+            "server exited before tools/list"
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        if value["id"] == 2 {
+            break value;
+        }
+    };
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "checkout_preflight")
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    let schema = tool["inputSchema"].to_string();
+    for value in ["ssh_config_mode", "strict", "system"] {
+        assert!(schema.contains(value), "missing schema value: {value}");
+    }
+    let description = tool["description"].as_str().unwrap();
+    for warning in ["Match exec", "proxy", "local commands", "agent", "keychain"] {
+        assert!(description.contains(warning), "missing warning: {warning}");
+    }
+}
+
+#[test]
+fn ssh_config_mode_is_optional_and_rejects_invalid_values() {
+    let base = json!({"checkout_path": "/tmp/repo", "expected_host": EXPECTED_HOST, "expected_login": EXPECTED_LOGIN});
+    let default: CheckoutPreflightInput = serde_json::from_value(base.clone()).unwrap();
+    assert!(matches!(
+        default.ssh_config_mode,
+        ghbrief::checkout::SshConfigMode::Strict
+    ));
+    for value in [json!("other"), json!(null), json!(1), json!("SYSTEM")] {
+        let mut request = base.clone();
+        request["ssh_config_mode"] = value;
+        assert!(serde_json::from_value::<CheckoutPreflightInput>(request).is_err());
+    }
+}
+
+#[tokio::test]
+async fn system_mode_uses_normal_ssh_arguments_and_validates_identity() {
+    for (host, user, login, failure, expected) in [
+        (EXPECTED_HOST, "git", EXPECTED_LOGIN, false, "verified"),
+        (
+            "other.example",
+            "git",
+            EXPECTED_LOGIN,
+            false,
+            "remote_host_mismatch",
+        ),
+        (
+            EXPECTED_HOST,
+            "deploy",
+            EXPECTED_LOGIN,
+            false,
+            "ssh_user_mismatch",
+        ),
+        (
+            EXPECTED_HOST,
+            "git",
+            "other-account",
+            false,
+            "ssh_identity_mismatch",
+        ),
+        (
+            EXPECTED_HOST,
+            "git",
+            EXPECTED_LOGIN,
+            true,
+            "ssh_host_key_unverified",
+        ),
+    ] {
+        let temp = TempDir::new("system-mode");
+        let repo = create_repo(temp.path(), Some("git@github-work:inditex/app-icbcmed.git"));
+        let gh = gh_mock(EXPECTED_LOGIN, EXPECTED_LOGIN);
+        let marker = temp.path().join("authentication-attempted");
+        let body = format!(
+            r#"case " $* " in *" -F "*) exit 75 ;; esac
+case " $* " in *" BatchMode=yes "*) ;; *) exit 76 ;; esac
+case " $* " in *" ProxyCommand=none "*|*" AddKeysToAgent=no "*|*" UseKeychain=no "*) exit 77 ;; esac
+case " $* " in
+  *" -G "*) printf '%s\n' 'hostname {host}' 'user {user}'; exit 0 ;;
+  *" -T "*)
+    case " $* " in *" StrictHostKeyChecking=yes "*" UpdateHostKeys=no "*" ConnectTimeout=10 "*) ;; *) exit 78 ;; esac
+    : > '{marker}'
+    if {failure}; then printf '%s\n' 'Host key verification failed. secret-output' >&2; exit 255; fi
+    printf '%s\n' "Hi {login}! You've successfully authenticated, but GitHub does not provide shell access."
+    exit 1 ;;
+esac
+exit 79"#,
+            marker = marker.display()
+        );
+        let ssh = MockProgram::new("system-ssh", &body);
+        let mut config = config(temp.path(), &gh, Some(&ssh));
+        config.ssh_config_paths = vec![temp.path().join("not-a-valid-config-directory\0")];
+        let mut request = input(&repo);
+        request.ssh_config_mode = ghbrief::checkout::SshConfigMode::System;
+        let result = checkout_preflight(request, &config).await;
+        if expected == "verified" {
+            let value = result.unwrap();
+            assert_eq!(value["status"], "verified");
+            assert_eq!(value["sshIdentity"]["strictHostKeyChecking"], "yes");
+            assert_eq!(value["sshIdentity"]["promptsDisabled"], true);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, expected);
+            assert!(!error.as_value().to_string().contains("secret-output"));
+        }
+        assert_eq!(marker.exists(), host == EXPECTED_HOST && user == "git");
+    }
+}
+
+#[test]
+fn openssh_config_resolution_can_execute_match_exec() {
+    let temp = TempDir::new("match-exec");
+    let config = temp.path().join("config");
+    let marker = temp.path().join("executed");
+    fs::write(
+        &config,
+        format!(
+            "Match exec \"touch {}\"\n  HostName github.com\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new("/usr/bin/ssh")
+        .args(["-G", "-F"])
+        .arg(&config)
+        .arg("git@fixture")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(marker.exists());
 }
 
 #[tokio::test]
@@ -619,6 +793,226 @@ fn openssh_resolves_alias_from_the_validated_stdin_snapshot() {
     let resolved = String::from_utf8_lossy(&output.stdout);
     assert!(resolved.lines().any(|line| line == "hostname github.com"));
     assert!(resolved.lines().any(|line| line == "user git"));
+}
+
+#[tokio::test]
+async fn captures_nested_macos_includes_in_openssh_order() {
+    let temp = TempDir::new("nested-macos-includes");
+    let root = temp.path().canonicalize().unwrap();
+    let user_config = root.join(".ssh/config");
+    let colima_config = root.join(".colima/ssh_config");
+    let parts = root.join(".ssh/ssh_config.d");
+    let crypto = root.join(".ssh/crypto.conf");
+    fs::create_dir_all(colima_config.parent().unwrap()).unwrap();
+    fs::create_dir_all(&parts).unwrap();
+    fs::write(&user_config, format!(
+        "Host github-work\n  Include {}\n  Include {}/missing*.conf\n  Port 2222\n  IdentityFile /fixture/identity\n",
+        colima_config.display(), parts.display(),
+    )).unwrap();
+    fs::write(
+        &colima_config,
+        format!("Include {}/*.conf\nHost unrelated\n", parts.display()),
+    )
+    .unwrap();
+    fs::write(
+        parts.join("20-fallback.conf"),
+        "Host *\n  HostName fallback.invalid\n",
+    )
+    .unwrap();
+    fs::write(
+        parts.join("10-crypto.conf"),
+        format!("Include {}\n", crypto.display()),
+    )
+    .unwrap();
+    fs::write(parts.join(".00-hidden.conf"), "HostName hidden.invalid\n").unwrap();
+    fs::write(
+        &crypto,
+        "Host github-work\n  HostName github.com\nHost unrelated\n",
+    )
+    .unwrap();
+
+    let output = Command::new("/usr/bin/ssh")
+        .args(["-G", "-F"])
+        .arg(&user_config)
+        .arg("git@github-work")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let original = String::from_utf8_lossy(&output.stdout);
+    for value in [
+        "hostname github.com",
+        "port 2222",
+        "identityfile /fixture/identity",
+    ] {
+        assert!(original.lines().any(|line| line == value), "{value}");
+    }
+
+    let repo = create_repo(&root, Some("git@github-work:inditex/app-icbcmed.git"));
+    let gh = gh_mock(EXPECTED_LOGIN, EXPECTED_LOGIN);
+    let ssh = literal_include_ssh_mock(&root, &crypto);
+    let mut config = config(&root, &gh, Some(&ssh));
+    config.ssh_config_paths = vec![user_config];
+    let result = checkout_preflight(input(&repo), &config).await.unwrap();
+    assert_eq!(result["remote"]["effectiveHost"], EXPECTED_HOST);
+    assert_eq!(result["sshIdentity"]["authenticatedLogin"], EXPECTED_LOGIN);
+    assert_snapshot_removed(&root);
+}
+
+#[tokio::test]
+async fn reuses_confined_literal_include_for_resolution_and_authentication() {
+    let temp = TempDir::new("literal-include");
+    let root = temp.path().canonicalize().unwrap();
+    let user_config = root.join(".ssh/config");
+    let included = root.join(".colima/ssh_config");
+    let second_config = root.join("other-config");
+    fs::create_dir_all(user_config.parent().unwrap()).unwrap();
+    fs::create_dir_all(included.parent().unwrap()).unwrap();
+    fs::write(
+        &user_config,
+        format!(
+            "Host github-work\n  Include {}\n  Port 2222\nHost unrelated\n",
+            included.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &included,
+        "Host github-work\n  HostName github.com\nHost unrelated\n",
+    )
+    .unwrap();
+    fs::write(&second_config, "IdentityFile /fixture/identity\n").unwrap();
+    let repo = create_repo(&root, Some("git@github-work:inditex/app-icbcmed.git"));
+    let gh = gh_mock(EXPECTED_LOGIN, EXPECTED_LOGIN);
+    let ssh = literal_include_ssh_mock(&root, &included);
+    let mut config = config(&root, &gh, Some(&ssh));
+    config.ssh_config_paths = vec![user_config, second_config];
+
+    let result = checkout_preflight(input(&repo), &config).await.unwrap();
+
+    assert_eq!(result["remote"]["effectiveHost"], EXPECTED_HOST);
+    assert_eq!(result["sshIdentity"]["authenticatedLogin"], EXPECTED_LOGIN);
+    assert_snapshot_removed(&root);
+}
+
+#[tokio::test]
+async fn rejects_unsafe_include_graphs_before_ssh() {
+    let temp = TempDir::new("unsafe-include-graphs");
+    let root = temp.path().canonicalize().unwrap();
+    let ssh_dir = root.join(".ssh");
+    let user_config = ssh_dir.join("config");
+    let parts = ssh_dir.join("parts");
+    fs::create_dir_all(&parts).unwrap();
+    let outside = root.join("outside.conf");
+    fs::write(&outside, "HostName github.com\n").unwrap();
+    symlink(&outside, parts.join("link.conf")).unwrap();
+    symlink(&parts, ssh_dir.join("linked-dir")).unwrap();
+    let cycle = ssh_dir.join("cycle.conf");
+    fs::write(&cycle, format!("Include {}\n", user_config.display())).unwrap();
+    let repo = create_repo(&root, Some("git@github-work:inditex/app-icbcmed.git"));
+    let gh = gh_mock(EXPECTED_LOGIN, EXPECTED_LOGIN);
+    let mut config = config(&root, &gh, None);
+    config.ssh_config_paths = vec![user_config.clone()];
+    for (target, code) in [
+        (cycle, "ssh_config_unsupported"),
+        (outside, "ssh_config_unsupported"),
+        (ssh_dir.join("../outside.conf"), "ssh_config_unsupported"),
+        (ssh_dir.join("*/link.conf"), "ssh_config_unsupported"),
+        (parts.join("**.conf"), "ssh_config_unsupported"),
+        (parts.join("*.conf"), "ssh_config_snapshot_unavailable"),
+        (
+            ssh_dir.join("linked-dir/*.conf"),
+            "ssh_config_snapshot_unavailable",
+        ),
+    ] {
+        fs::write(&user_config, format!("Include {}\n", target.display())).unwrap();
+        let error = checkout_preflight(input(&repo), &config).await.unwrap_err();
+        assert_eq!(error.code, code, "{}", target.display());
+    }
+}
+
+#[tokio::test]
+async fn bounds_nested_include_capture() {
+    let temp = TempDir::new("include-limits");
+    let root = temp.path().canonicalize().unwrap();
+    let ssh_dir = root.join(".ssh");
+    let user_config = ssh_dir.join("config");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    for id in 0..33 {
+        let next = ssh_dir.join(format!("part-{}.conf", id + 1));
+        fs::write(
+            ssh_dir.join(format!("part-{id}.conf")),
+            format!("Include {}\n", next.display()),
+        )
+        .unwrap();
+    }
+    let large = ssh_dir.join("large.conf");
+    fs::write(&large, vec![b'#'; 1024 * 1024 + 1]).unwrap();
+    let leaf = ssh_dir.join("leaf.conf");
+    fs::write(&leaf, "HostName github.com\n").unwrap();
+    let repo = create_repo(&root, Some("git@github-work:inditex/app-icbcmed.git"));
+    let gh = gh_mock(EXPECTED_LOGIN, EXPECTED_LOGIN);
+    let mut config = config(&root, &gh, None);
+    config.ssh_config_paths = vec![user_config.clone()];
+    for (target, count, code) in [
+        (ssh_dir.join("part-0.conf"), 1, "ssh_config_unsupported"),
+        (large, 1, "ssh_config_snapshot_unavailable"),
+        (leaf, 33, "ssh_config_snapshot_unavailable"),
+        (
+            ssh_dir.join("missing*.conf"),
+            129,
+            "ssh_config_snapshot_unavailable",
+        ),
+    ] {
+        fs::write(
+            &user_config,
+            format!("Include {}\n", target.display()).repeat(count),
+        )
+        .unwrap();
+        let error = checkout_preflight(input(&repo), &config).await.unwrap_err();
+        assert_eq!(error.code, code, "{}", target.display());
+    }
+}
+
+fn assert_snapshot_removed(root: &Path) {
+    let record = fs::read_to_string(root.join("snapshot-record")).unwrap();
+    for line in record.lines() {
+        let generated_path = Path::new(line.strip_prefix("Include ").unwrap());
+        assert!(generated_path.is_absolute());
+        assert!(
+            !generated_path.exists(),
+            "snapshot should be removed after preflight"
+        );
+    }
+}
+
+fn literal_include_ssh_mock(root: &Path, included: &Path) -> MockProgram {
+    MockProgram::new(
+        "literal-include",
+        &format!(
+            r#"snapshot=$(cat)
+case " $* " in
+  *' -G '*)
+    printf '%s\n' "$snapshot" > '{record}'
+    printf '%s\n' "$snapshot" | /usr/bin/ssh "$@"
+    printf '%s\n' 'HostName changed.invalid' > '{included}'
+    ;;
+  *' -T '*)
+    case " $* " in *' -F /dev/stdin '*) ;; *) exit 75 ;; esac
+    test "$snapshot" = "$(cat '{record}')"
+    case " $* " in *' AddKeysToAgent=no '*' UseKeychain=no '*) ;; *) exit 72 ;; esac
+    resolved=$(printf '%s\n' "$snapshot" | /usr/bin/ssh -q -G -F /dev/stdin git@github-work)
+    printf '%s\n' "$resolved" | grep -Fx 'hostname github.com' >/dev/null
+    printf '%s\n' "$resolved" | grep -Fx 'port 2222' >/dev/null
+    printf '%s\n' "$resolved" | grep -Fx 'identityfile /fixture/identity' >/dev/null
+    printf '%s\n' "Hi {EXPECTED_LOGIN}! You've successfully authenticated, but GitHub does not provide shell access."
+    exit 1
+    ;;
+  *) exit 73 ;;
+esac"#,
+            record = root.join("snapshot-record").display(),
+            included = included.display(),
+        ),
+    )
 }
 
 #[tokio::test]
@@ -911,7 +1305,7 @@ async fn rejects_success_greeting_when_ssh_exits_with_failure_status() {
 }
 
 #[tokio::test]
-async fn rejects_greeting_written_only_to_stderr() {
+async fn accepts_greeting_written_only_to_stderr() {
     let temp = TempDir::new("ssh-stderr-greeting");
     let repo = create_repo(temp.path(), Some("git@github-work:inditex/app-icbcmed.git"));
     let gh = gh_mock(EXPECTED_LOGIN, EXPECTED_LOGIN);
@@ -919,9 +1313,84 @@ async fn rejects_greeting_written_only_to_stderr() {
     let mut config = config(temp.path(), &gh, Some(&ssh));
     config.ssh_config_paths = vec![ssh_alias_config(temp.path(), "github-work", EXPECTED_HOST)];
 
-    let error = checkout_preflight(input(&repo), &config).await.unwrap_err();
+    let result = checkout_preflight(input(&repo), &config).await.unwrap();
 
-    assert_eq!(error.code, "ssh_identity_unverified");
+    assert_eq!(result["sshIdentity"]["authenticatedLogin"], EXPECTED_LOGIN);
+}
+
+#[tokio::test]
+async fn verifies_ssh_streams_in_strict_and_system_modes() {
+    let greeting = "Hi antonio-soft-itx! You've successfully authenticated, but GitHub does not provide shell access.";
+    let other = "Hi other-account! You've successfully authenticated, but GitHub does not provide shell access.";
+    let cases = [
+        ("stderr", "", greeting, 1, "verified"),
+        ("mismatch", "", other, 1, "ssh_identity_mismatch"),
+        ("exit-zero", "", greeting, 0, "ssh_identity_unverified"),
+        ("exit-255", "", greeting, 255, "ssh_identity_unverified"),
+        (
+            "substring",
+            "",
+            "prefix Hi antonio-soft-itx! You've successfully authenticated, but GitHub does not provide shell access.",
+            1,
+            "ssh_identity_unverified",
+        ),
+        (
+            "contradiction",
+            greeting,
+            other,
+            1,
+            "ssh_identity_unverified",
+        ),
+        (
+            "host-key",
+            greeting,
+            "Host key verification failed. secret-output",
+            1,
+            "ssh_host_key_unverified",
+        ),
+        (
+            "permission",
+            greeting,
+            "Permission denied (publickey). secret-output",
+            1,
+            "ssh_authentication_failed",
+        ),
+    ];
+    for system in [false, true] {
+        for (label, stdout, stderr, status, expected) in cases {
+            let temp = TempDir::new(label);
+            let repo = create_repo(temp.path(), Some("git@github-work:inditex/app-icbcmed.git"));
+            let gh = gh_mock(EXPECTED_LOGIN, EXPECTED_LOGIN);
+            let body = format!(
+                r#"while IFS= read -r line; do :; done
+case " $* " in
+  *" -G "*) printf '%s\n' 'hostname github.com' 'user git'; exit 0 ;;
+  *" -T "*) printf '%s' "{stdout}"; printf '%s' "{stderr}" >&2; exit {status} ;;
+esac
+exit 79"#
+            );
+            let ssh = MockProgram::new("ssh-streams", &body);
+            let mut config = config(temp.path(), &gh, Some(&ssh));
+            config.ssh_config_paths =
+                vec![ssh_alias_config(temp.path(), "github-work", EXPECTED_HOST)];
+            let mut request = input(&repo);
+            if system {
+                request.ssh_config_mode = ghbrief::checkout::SshConfigMode::System;
+            }
+            let result = checkout_preflight(request, &config).await;
+            if expected == "verified" {
+                assert_eq!(
+                    result.unwrap()["sshIdentity"]["authenticatedLogin"],
+                    EXPECTED_LOGIN,
+                    "{label}"
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, expected, "{label}, system={system}");
+                assert!(!error.as_value().to_string().contains("secret-output"));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1012,6 +1481,7 @@ async fn rejects_ssh_config_directives_that_can_execute_or_redirect_commands() {
         "LocalCommand run-command",
         "PermitLocalCommand yes",
         "AddKeysToAgent yes",
+        "UseKeychain yes",
     ];
 
     for directive in directives {

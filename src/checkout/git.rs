@@ -111,7 +111,7 @@ pub(super) async fn read_git_path(
 pub(super) async fn select_remote(
     git_bin: &Path,
     ssh_bin: &Path,
-    ssh_config_paths: &[PathBuf],
+    ssh_config_paths: Option<&[PathBuf]>,
     checkout: &Path,
     expected_host: &str,
 ) -> Result<Remote, CheckoutPreflightError> {
@@ -134,7 +134,7 @@ pub(super) async fn select_remote(
 async fn select_origin_remote(
     git_bin: &Path,
     ssh_bin: &Path,
-    ssh_config_paths: &[PathBuf],
+    ssh_config_paths: Option<&[PathBuf]>,
     checkout: &Path,
     expected_host: &str,
 ) -> Result<Remote, CheckoutPreflightError> {
@@ -155,7 +155,7 @@ async fn select_matching_remote(
     names: Vec<String>,
     git_bin: &Path,
     ssh_bin: &Path,
-    ssh_config_paths: &[PathBuf],
+    ssh_config_paths: Option<&[PathBuf]>,
     checkout: &Path,
     expected_host: &str,
 ) -> Result<Remote, CheckoutPreflightError> {
@@ -183,7 +183,7 @@ async fn select_matching_remote(
 async fn resolve_named_remote(
     git_bin: &Path,
     ssh_bin: &Path,
-    ssh_config_paths: &[PathBuf],
+    ssh_config_paths: Option<&[PathBuf]>,
     checkout: &Path,
     name: &str,
     expected_host: &str,
@@ -219,7 +219,7 @@ fn choose_matching_remote(
 async fn resolve_single_remote(
     git_bin: &Path,
     ssh_bin: &Path,
-    ssh_config_paths: &[PathBuf],
+    ssh_config_paths: Option<&[PathBuf]>,
     checkout: &Path,
     name: &str,
     urls: &[String],

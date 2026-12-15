@@ -14,6 +14,7 @@ use super::remote::Remote;
 use super::{
     CheckoutPreflightError,
     git::{run_git, run_output_with_stdin, ssh_config_stdin_path},
+    ssh_greeting::ssh_authenticated_login,
 };
 
 pub(super) async fn ensure_default_git_ssh(
@@ -125,8 +126,18 @@ pub(super) fn ensure_ssh_home_known() -> Result<(), CheckoutPreflightError> {
 }
 
 /// Snapshot safe SSH config once so alias resolution and authentication use identical settings.
-pub(super) fn load_safe_ssh_config(paths: &[PathBuf]) -> Result<String, CheckoutPreflightError> {
-    let mut snapshot = String::new();
+pub(super) struct SafeSshConfig {
+    pub(super) input: String,
+    #[cfg(unix)]
+    pub(super) _files: Option<super::snapshot::IncludeSnapshot>,
+}
+
+pub(super) fn load_safe_ssh_config(
+    paths: &[PathBuf],
+) -> Result<SafeSshConfig, CheckoutPreflightError> {
+    let mut documents = Vec::new();
+    #[cfg(unix)]
+    let mut files = super::snapshot::IncludeSnapshot::new(paths);
     let mut loaded = HashSet::new();
     for path in paths {
         let Some(canonical) = canonical_ssh_config_path(path)? else {
@@ -134,10 +145,19 @@ pub(super) fn load_safe_ssh_config(paths: &[PathBuf]) -> Result<String, Checkout
         };
         if loaded.insert(canonical.clone()) {
             let contents = read_ssh_config(&canonical)?;
-            snapshot.push_str(&sanitize_ssh_config(&contents)?);
+            #[cfg(unix)]
+            let safe = sanitize_ssh_config(&contents, |line| files.capture(line))?;
+            #[cfg(not(unix))]
+            let safe = sanitize_ssh_config(&contents, |_| Err(unsupported_ssh_config()))?;
+            documents.push(safe);
         }
     }
-    Ok(snapshot)
+    #[cfg(unix)]
+    return files.finish(documents);
+    #[cfg(not(unix))]
+    Ok(SafeSshConfig {
+        input: documents.concat(),
+    })
 }
 
 fn canonical_ssh_config_path(path: &Path) -> Result<Option<PathBuf>, CheckoutPreflightError> {
@@ -176,23 +196,41 @@ fn read_ssh_config(path: &Path) -> Result<String, CheckoutPreflightError> {
     })
 }
 
-fn sanitize_ssh_config(contents: &str) -> Result<String, CheckoutPreflightError> {
+pub(super) fn sanitize_ssh_config(
+    contents: &str,
+    mut include: impl FnMut(&str) -> Result<String, CheckoutPreflightError>,
+) -> Result<String, CheckoutPreflightError> {
     let mut safe = String::new();
     for line in contents.lines() {
         if is_ssh_environment_directive(line) {
             continue;
         }
-        if has_unsafe_ssh_directive(line) {
-            return Err(CheckoutPreflightError::new(
-                "ssh_config_unsupported",
-                "SSH configuration contains command or include directives that cannot be safely verified by this tool.",
-                json!({}),
-            ));
-        }
-        safe.push_str(line);
+        let replacement = sanitize_ssh_line(line, &mut include)?;
+        safe.push_str(replacement.as_deref().unwrap_or(line));
         safe.push('\n');
     }
     Ok(safe)
+}
+
+fn sanitize_ssh_line(
+    line: &str,
+    include: &mut impl FnMut(&str) -> Result<String, CheckoutPreflightError>,
+) -> Result<Option<String>, CheckoutPreflightError> {
+    if line.contains('\0') || has_unsafe_ssh_directive(line) {
+        return Err(unsupported_ssh_config());
+    }
+    if ssh_directive_parts(line).is_some_and(|(name, _)| name.eq_ignore_ascii_case("include")) {
+        return include(line).map(Some);
+    }
+    Ok(None)
+}
+
+pub(super) fn unsupported_ssh_config() -> CheckoutPreflightError {
+    CheckoutPreflightError::new(
+        "ssh_config_unsupported",
+        "SSH configuration contains command or include directives that cannot be safely verified by this tool.",
+        json!({}),
+    )
 }
 
 fn is_ssh_environment_directive(line: &str) -> bool {
@@ -206,6 +244,9 @@ fn has_unsafe_ssh_directive(line: &str) -> bool {
     let Some((directive, value)) = ssh_directive_parts(line) else {
         return false;
     };
+    if !directive.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return true;
+    }
     let directive = directive.to_ascii_lowercase();
     is_unconditionally_unsafe_ssh_directive(&directive) || is_enabled_ssh_command(&directive, value)
 }
@@ -225,7 +266,7 @@ fn ssh_directive_parts(line: &str) -> Option<(&str, &str)> {
 fn is_unconditionally_unsafe_ssh_directive(directive: &str) -> bool {
     matches!(
         directive,
-        "include" | "match" | "pkcs11provider" | "securitykeyprovider" | "remotecommand"
+        "match" | "pkcs11provider" | "securitykeyprovider" | "remotecommand"
     )
 }
 
@@ -234,7 +275,7 @@ fn is_enabled_ssh_command(directive: &str, value: &str) -> bool {
         "proxycommand" | "proxyjump" | "knownhostscommand" => !value.eq_ignore_ascii_case("none"),
         "localcommand" => !value.is_empty(),
         "permitlocalcommand" => value.eq_ignore_ascii_case("yes"),
-        "addkeystoagent" => !value.eq_ignore_ascii_case("no"),
+        "addkeystoagent" | "usekeychain" => !value.eq_ignore_ascii_case("no"),
         _ => false,
     }
 }
@@ -243,16 +284,42 @@ pub(super) async fn resolve_ssh_alias(
     ssh_bin: &Path,
     checkout: &Path,
     remote: &Remote,
-    ssh_config: &str,
+    ssh_config: Option<&SafeSshConfig>,
 ) -> Result<(String, String), CheckoutPreflightError> {
+    let args = ssh_resolution_args(remote, ssh_config)?;
+    let mut command = Command::new(ssh_bin);
+    command
+        .args(args)
+        .current_dir(checkout)
+        .stdin(Stdio::piped())
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .kill_on_drop(true);
+    let output = run_output_with_stdin(
+        command,
+        "SSH configuration resolution",
+        ssh_config.map_or("", |config| &config.input),
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(CheckoutPreflightError::new(
+            "ssh_config_unverifiable",
+            "OpenSSH could not resolve the configured host alias.",
+            json!({ "configuredHost": remote.configured_host }),
+        ));
+    }
+    parse_ssh_config(&output.stdout)
+}
+
+fn ssh_resolution_args(
+    remote: &Remote,
+    ssh_config: Option<&SafeSshConfig>,
+) -> Result<Vec<String>, CheckoutPreflightError> {
     let destination = format!(
         "{}@{}",
         remote.ssh_user.as_deref().unwrap_or("git"),
         remote.configured_host
     );
     let mut args = vec![
-        "-F".to_owned(),
-        ssh_config_stdin_path()?.to_owned(),
         "-G".to_owned(),
         "-o".to_owned(),
         "BatchMode=yes".to_owned(),
@@ -271,30 +338,24 @@ pub(super) async fn resolve_ssh_alias(
         "-o".to_owned(),
         "AddKeysToAgent=no".to_owned(),
         "-o".to_owned(),
+        "IgnoreUnknown=UseKeychain".to_owned(),
+        "-o".to_owned(),
+        "UseKeychain=no".to_owned(),
+        "-o".to_owned(),
         "ClearAllForwardings=yes".to_owned(),
         "-o".to_owned(),
         "ForwardAgent=no".to_owned(),
     ];
+    if ssh_config.is_some() {
+        args.splice(0..0, ["-F".to_owned(), ssh_config_stdin_path()?.to_owned()]);
+    } else {
+        args.truncate(3);
+    }
     if let Some(port) = &remote.ssh_port {
         args.extend(["-p".to_owned(), port.clone()]);
     }
     args.push(destination);
-    let mut command = Command::new(ssh_bin);
-    command
-        .args(args)
-        .current_dir(checkout)
-        .stdin(Stdio::piped())
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .kill_on_drop(true);
-    let output = run_output_with_stdin(command, "SSH configuration resolution", ssh_config).await?;
-    if !output.status.success() {
-        return Err(CheckoutPreflightError::new(
-            "ssh_config_unverifiable",
-            "OpenSSH could not resolve the configured host alias.",
-            json!({ "configuredHost": remote.configured_host }),
-        ));
-    }
-    parse_ssh_config(&output.stdout)
+    Ok(args)
 }
 
 fn parse_ssh_config(output: &[u8]) -> Result<(String, String), CheckoutPreflightError> {
@@ -349,13 +410,7 @@ pub(super) async fn verify_ssh_identity(
     remote: &Remote,
     expected_login: &str,
 ) -> Result<Value, CheckoutPreflightError> {
-    let ssh_config = remote.ssh_config.as_deref().ok_or_else(|| {
-        CheckoutPreflightError::new(
-            "ssh_config_unverifiable",
-            "The resolved SSH configuration snapshot is unavailable.",
-            json!({}),
-        )
-    })?;
+    let ssh_config = remote.ssh_config.as_ref();
     let mut args = ssh_auth_args(remote)?;
     args.push(ssh_destination(remote));
     let mut command = Command::new(ssh_bin);
@@ -365,7 +420,12 @@ pub(super) async fn verify_ssh_identity(
         .stdin(Stdio::piped())
         .env("SSH_ASKPASS_REQUIRE", "never")
         .kill_on_drop(true);
-    let output = run_output_with_stdin(command, "SSH identity verification", ssh_config).await?;
+    let output = run_output_with_stdin(
+        command,
+        "SSH identity verification",
+        ssh_config.map_or("", |config| &config.input),
+    )
+    .await?;
     ssh_identity_evidence(output, remote, expected_login)
 }
 
@@ -379,8 +439,6 @@ fn ssh_destination(remote: &Remote) -> String {
 
 fn ssh_auth_args(remote: &Remote) -> Result<Vec<String>, CheckoutPreflightError> {
     let mut args = vec![
-        "-F".to_owned(),
-        ssh_config_stdin_path()?.to_owned(),
         "-T".to_owned(),
         "-o".to_owned(),
         "BatchMode=yes".to_owned(),
@@ -405,10 +463,19 @@ fn ssh_auth_args(remote: &Remote) -> Result<Vec<String>, CheckoutPreflightError>
         "-o".to_owned(),
         "AddKeysToAgent=no".to_owned(),
         "-o".to_owned(),
+        "IgnoreUnknown=UseKeychain".to_owned(),
+        "-o".to_owned(),
+        "UseKeychain=no".to_owned(),
+        "-o".to_owned(),
         "ClearAllForwardings=yes".to_owned(),
         "-o".to_owned(),
         "ForwardAgent=no".to_owned(),
     ];
+    if remote.ssh_config.is_some() {
+        args.splice(0..0, ["-F".to_owned(), ssh_config_stdin_path()?.to_owned()]);
+    } else {
+        args.truncate(9);
+    }
     if let Some(port) = &remote.ssh_port {
         args.extend(["-p".to_owned(), port.clone()]);
     }
@@ -444,38 +511,6 @@ fn ssh_identity_evidence(
         "strictHostKeyChecking": "yes",
         "promptsDisabled": true,
     }))
-}
-
-fn ssh_authenticated_login(output: &Output) -> Option<String> {
-    if output.status.code() != Some(1) {
-        return None;
-    }
-    let greeting = single_nonempty_stdout_line(&output.stdout)?;
-    let login = github_login_from_greeting(&greeting)?;
-    valid_github_login(login).then(|| login.to_owned())
-}
-
-fn single_nonempty_stdout_line(stdout: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(stdout);
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let greeting = lines.next()?;
-    lines.next().is_none().then(|| greeting.to_owned())
-}
-
-fn github_login_from_greeting(greeting: &str) -> Option<&str> {
-    greeting.strip_prefix("Hi ")?.strip_suffix(
-        "! You've successfully authenticated, but GitHub does not provide shell access.",
-    )
-}
-
-fn valid_github_login(login: &str) -> bool {
-    !login.is_empty()
-        && login.len() <= 39
-        && login
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        && !login.starts_with('-')
-        && !login.ends_with('-')
 }
 
 fn ssh_auth_error(output: &Output) -> CheckoutPreflightError {

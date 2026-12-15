@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use super::CheckoutPreflightError;
 use super::ssh::{
-    ensure_default_git_ssh, ensure_ssh_home_known, load_safe_ssh_config, resolve_ssh_alias,
+    SafeSshConfig, ensure_default_git_ssh, ensure_ssh_home_known, load_safe_ssh_config,
+    resolve_ssh_alias,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +33,7 @@ pub(super) struct Remote {
     pub(super) transport: Transport,
     pub(super) ssh_user: Option<String>,
     pub(super) ssh_port: Option<String>,
-    pub(super) ssh_config: Option<String>,
+    pub(super) ssh_config: Option<SafeSshConfig>,
 }
 
 impl Remote {
@@ -124,7 +125,7 @@ pub(super) fn ambiguous_remote() -> CheckoutPreflightError {
 pub(super) async fn resolve_remote(
     git_bin: &Path,
     ssh_bin: &Path,
-    ssh_config_paths: &[PathBuf],
+    ssh_config_paths: Option<&[PathBuf]>,
     checkout: &Path,
     name: &str,
     url: &str,
@@ -140,15 +141,15 @@ async fn resolve_ssh_remote(
     mut remote: Remote,
     git_bin: &Path,
     ssh_bin: &Path,
-    ssh_config_paths: &[PathBuf],
+    ssh_config_paths: Option<&[PathBuf]>,
     checkout: &Path,
 ) -> Result<Remote, CheckoutPreflightError> {
     ensure_default_git_ssh(git_bin, checkout).await?;
     ensure_ssh_home_known()?;
-    let ssh_config = load_safe_ssh_config(ssh_config_paths)?;
-    let (host, user) = resolve_ssh_alias(ssh_bin, checkout, &remote, &ssh_config).await?;
+    let ssh_config = ssh_config_paths.map(load_safe_ssh_config).transpose()?;
+    let (host, user) = resolve_ssh_alias(ssh_bin, checkout, &remote, ssh_config.as_ref()).await?;
     ensure_git_ssh_user(&remote.name, &user)?;
-    remote.ssh_config = Some(ssh_config);
+    remote.ssh_config = ssh_config;
     remote.effective_host = host;
     Ok(remote)
 }

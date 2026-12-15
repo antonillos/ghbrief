@@ -6,15 +6,28 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod config;
+#[cfg(unix)]
+mod confined;
 mod git;
 mod remote;
+#[cfg(unix)]
+mod snapshot;
 mod ssh;
+mod ssh_greeting;
 
 pub use config::CheckoutPreflightConfig;
 use config::ensure_expected_host_allowed;
 use git::{canonical_directory, canonical_roots, ensure_authorized, read_git_path, select_remote};
 use remote::{Remote, Transport};
 use ssh::verify_ssh_identity;
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SshConfigMode {
+    #[default]
+    Strict,
+    System,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +38,9 @@ pub struct CheckoutPreflightInput {
     pub expected_host: String,
     /// Expected GitHub login for both gh and SSH authentication.
     pub expected_login: String,
+    /// strict (default) or system; system may execute configured commands and affect agent/Keychain.
+    #[serde(default)]
+    pub ssh_config_mode: SshConfigMode,
 }
 
 #[derive(Debug)]
@@ -85,7 +101,10 @@ async fn prepare_checkout(
     let remote = select_remote(
         &config.git_bin,
         &config.ssh_bin,
-        &config.ssh_config_paths,
+        match input.ssh_config_mode {
+            SshConfigMode::Strict => Some(&config.ssh_config_paths),
+            SshConfigMode::System => None,
+        },
         &git_root,
         &expected_host,
     )

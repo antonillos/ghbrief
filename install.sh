@@ -24,6 +24,11 @@ for dependency in cargo gh; do
   fi
 done
 
+if [[ "${1:-}" != --bin-only ]] && ! command -v python3 >/dev/null 2>&1; then
+  printf '%s\n' 'Required executable not found on PATH: python3' >&2
+  exit 1
+fi
+
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 install_root=${GHBRIEF_INSTALL_ROOT:-"$HOME/.local"}
 if [[ "$install_root" != /* ]]; then
@@ -40,19 +45,40 @@ if [[ "${1:-}" == --bin-only ]]; then
 fi
 
 failed=0
+check="$source_dir/install-config-check.py"
 if command -v codex >/dev/null 2>&1; then
-  codex mcp add ghbrief -- "$binary" || failed=1
+  if ! codex_list=$(codex mcp list --json); then
+    printf '%s\n' 'Cannot list Codex registrations; configuration unchanged.' >&2
+    failed=1
+  elif printf '%s' "$codex_list" | python3 "$check" codex; then
+    codex mcp add ghbrief -- "$binary" || failed=1
+  else
+    status=$?
+    if [[ "$status" == 3 ]]; then
+      printf '%s\n' 'Existing Codex ghbrief registration preserved.'
+    else
+      printf '%s\n' 'Cannot verify Codex registration; configuration unchanged.' >&2
+      failed=1
+    fi
+  fi
 else
   printf '%s\n' 'Codex CLI not found. Skipping Codex registration.'
 fi
 
 if command -v opencode >/dev/null 2>&1; then
-  if opencode mcp add --global ghbrief -- "$binary"; then
-    printf 'Registered ghbrief in the OpenCode global config (%s)\n' \
-      "$HOME/.config/opencode/opencode.json"
-  else
-    printf '%s\n' 'Failed to register ghbrief in the OpenCode global config.' >&2
+  if ! config_dir=$(opencode debug paths config); then
+    printf '%s\n' 'Cannot locate OpenCode config; configuration unchanged.' >&2
     failed=1
+  elif python3 "$check" opencode "$config_dir"; then
+    opencode mcp add ghbrief --global -- "$binary" || failed=1
+  else
+    status=$?
+    if [[ "$status" == 3 ]]; then
+      printf '%s\n' 'Existing OpenCode ghbrief registration preserved.'
+    else
+      printf '%s\n' 'Cannot verify OpenCode global registration; configuration unchanged.' >&2
+      failed=1
+    fi
   fi
 else
   printf '%s\n' 'OpenCode CLI not found. Skipping OpenCode registration.'

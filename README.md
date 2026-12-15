@@ -2,7 +2,7 @@
 
 A local Rust MCP server for compact GitHub pull request review, dispatch, issue triage, verdict reconciliation and CI failure diagnosis.
 
-Install Rust and GitHub CLI. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH.
+Install Rust, GitHub CLI and Python 3. Authenticate with `gh auth login`, then run `./install.sh` (or build with `cargo build --release` and configure your MCP client to launch the absolute path to `target/release/ghbrief` over stdio). The client must have `gh` on its PATH. The installer preserves existing OpenCode and Codex `ghbrief` registrations, including their environment and command; if an existing registration points elsewhere, update it explicitly. Use `./install.sh --bin-only` to update the binary without checking or changing client registrations; this mode does not require Python 3.
 
 GitHub access is read-only except for `verdict_reconcile`, which synchronizes review-status reactions and updates the visibility of superseded verdict comments. Use GitHub MCP for other authorized writes, such as editing issues, posting comments or opening PRs. Use `gh` as a fallback when GitHub MCP cannot perform the operation. Verify the account before any write.
 
@@ -14,6 +14,7 @@ Use `{"owner":"octocat","repo":"example","number":42}` for a PR or issue. Set `h
 | --- | --- |
 | Verify the active GitHub API account | ghbrief `whoami` with optional `host` |
 | Verify an authorized local checkout before scheduled dispatch | `checkout_preflight` with checkout path, expected host and login |
+| Acquire or release the persistent serial dispatcher lock | ghbrief `dispatch_lock` with `action` and owner credentials |
 | Scan open PRs or issues | `pr_dispatch_scan` or `issue_dispatch_scan` |
 | Assess one issue | `issue_triage_bundle` |
 | Screen a project for overlapping work | `board_scan` with `org` and project `number` |
@@ -43,7 +44,7 @@ For MCP-only dispatch, `whoami` checks the active `gh` login in the **ghbrief se
 
 ## `checkout_preflight`
 
-`checkout_preflight` is a read-only MCP preflight for a local checkout. The server must be launched with `GHBRIEF_ALLOWED_CHECKOUT_ROOTS` set to one or more existing absolute directories (separated with the platform path separator). The expected host is restricted to `github.com` by default; configure `GHBRIEF_ALLOWED_GITHUB_HOSTS` as a comma-separated hostname allowlist for GitHub Enterprise. The input cannot grant itself access: the requested checkout, canonical Git root and canonical Git common directory must all remain under an authorized root. Missing, inaccessible or unconfigured roots fail closed.
+`checkout_preflight` checks a local checkout without modifying its Git or SSH configuration. The server must be launched with `GHBRIEF_ALLOWED_CHECKOUT_ROOTS` set to one or more existing absolute directories (separated with the platform path separator). The expected host is restricted to `github.com` by default; configure `GHBRIEF_ALLOWED_GITHUB_HOSTS` as a comma-separated hostname allowlist for GitHub Enterprise. The input cannot grant itself access: the requested checkout, canonical Git root and canonical Git common directory must all remain under an authorized root. Missing, inaccessible or unconfigured roots fail closed.
 
 Input example:
 
@@ -97,7 +98,9 @@ A successful structured result has this shape (the actual paths and remote field
 
 Failures use MCP `structured_error` content `{code, message, evidence}`; raw command output is never included. For HTTPS remotes, `sshIdentity.status` is `not_required`.
 
-The operation uses fixed, non-interactive `git`, `gh` and (for SSH remotes) `ssh` invocations; it does not accept a command or shell text. It reads the effective fetch URL using Git, preferring `origin`; without `origin`, exactly one GitHub fetch remote must match `expected_host`. It supports HTTPS, `ssh://` and scp-style SSH URLs, resolves SSH aliases with `ssh -G`, and verifies the actual GitHub SSH greeting with `ssh -T`. SSH authentication uses batch mode and `StrictHostKeyChecking=yes`; acceptance requires OpenSSH exit status 1 plus the exact GitHub authentication greeting on stdout (a greeting on stderr or with another status is rejected). It never accepts new host keys or returns raw process output, URLs containing credentials, key material or SSH configuration contents. Alias resolution and authentication use the same validated SSH-config snapshot passed through `/dev/stdin`, without writing a temporary config file; servers without that mechanism return a structured unsupported error. `SendEnv` and `SetEnv` directives are removed from the snapshot so no client environment values are forwarded. Custom Git SSH commands/variants and SSH configurations using `Include`, `Match`, command hooks, proxy commands/jumps or provider-loading directives are rejected as not safely verifiable.
+The operation uses fixed, non-interactive `git`, `gh` and (for SSH remotes) `ssh` invocations; it does not accept a command or shell text. It reads the effective fetch URL using Git, preferring `origin`; without `origin`, exactly one GitHub fetch remote must match `expected_host`. It supports HTTPS, `ssh://` and scp-style SSH URLs, resolves SSH aliases with `ssh -G`, and verifies the actual GitHub SSH greeting with `ssh -T`. SSH authentication uses batch mode and `StrictHostKeyChecking=yes`; acceptance requires OpenSSH exit status 1 and the exact GitHub authentication greeting as the only nonempty line on either stdout or stderr, with the other stream empty or whitespace-only. Other status codes, extra output and conflicting greetings are rejected. It never accepts new host keys or returns raw process output, URLs containing credentials, key material or SSH configuration contents. In the default `ssh_config_mode: "strict"`, alias resolution and authentication use the same validated SSH-config snapshot passed through `/dev/stdin`; servers without that mechanism return a structured unsupported error. On Unix, `Include` accepts a single absolute literal path or one `*` in the final component under `~/.ssh`, `~/.colima` or `/etc/ssh`. Included files are read through directory descriptors without following symlinks, and copied into a private temporary directory with generated absolute `Include` paths. Nested includes and glob matches preserve separate OpenSSH `Host` scopes and glob order. A glob with no matches in a verified directory is a no-op. Cycles, symlinks, relative paths, other glob forms, quoting and multiple arguments fail closed. Capture is limited to 12 nested files, 32 materialized files, 128 include directives, 4,096 entries per listed directory and one MiB per included file. `SendEnv` and `SetEnv` directives are removed from the snapshot so no client environment values are forwarded. Custom Git SSH commands/variants are rejected in both modes. In strict mode, SSH configurations using `Match`, command hooks, proxy commands/jumps, provider-loading directives, enabled `AddKeysToAgent`, or enabled `UseKeychain` are rejected as not safely verifiable.
+
+Set `"ssh_config_mode": "system"` on an individual call to use normal OpenSSH configuration without a snapshot or `-F`. Only use it with trusted configuration: includes, `Match` (including `Match exec` during `ssh -G`), proxy commands, hooks and providers may execute commands; configured agent or Keychain behavior can change their state. The effective host and SSH user are checked before authentication, but configuration can change between `-G` and `-T`: the same snapshot is not guaranteed. The key used is not guaranteed to match Git, and security options enforced by this preflight can differ from Git. Batch mode, strict host-key checking, disabled SSH prompts and timeouts are enforced for the preflight; configured commands may themselves have side effects or prompt independently. In system mode, configured commands can write to stderr (or stdout) and imitate a greeting, so its presence alone cannot authenticate its origin; trust in those commands is required. The operation does not edit the user configuration.
 
 The result reports canonical checkout paths, selected remote identity, effective host, active `gh` login, GraphQL API viewer and (for SSH) the authenticated login. `whoami` keeps its existing `{host, viewer}` result shape. A dispatcher must verify the official GitHub MCP connection separately with `get_me`; it must require `checkout_preflight.status == "verified"` before `pr_dispatch_scan` and stop on every structured error. This tool does not acquire a dispatch lock or verify session capacity.
 
@@ -105,7 +108,41 @@ Example flow for the scheduled dispatcher:
 
 1. Verify the ghbrief account with `whoami` and the separate GitHub MCP account with `get_me`.
 2. Call `checkout_preflight` with the authorized checkout path, expected host and expected login.
-3. Independently acquire and verify the dispatcher’s exclusive lock and session capacity with the authorized orchestration mechanism; `checkout_preflight` does neither. Call `pr_dispatch_scan` only when the preflight result is `verified`, the lock is held, and capacity is confirmed. Never infer checkout, SSH, lock or capacity evidence from API identity.
+3. Acquire and verify the persistent dispatcher lock with `dispatch_lock`; `checkout_preflight` does neither. Call `pr_dispatch_scan` only when the preflight result is `verified`, the lock is held, and capacity is confirmed. Never infer checkout, SSH, lock or capacity evidence from API identity.
+
+## `dispatch_lock`
+
+`dispatch_lock` is a persistent per-repository serial lock for scheduled dispatch. It first runs the existing `checkout_preflight`, then stores state below `<git-common-dir>/ghbrief-dispatch-lock/`. All linked worktrees backed by the same canonical Git common directory intentionally share this lock. State has no TTL. The lock is not portable to an unrelated clone: that clone has a different git-common-dir and therefore a separate lock namespace. Storage rejects symlinks and non-regular files, uses random exclusive temporary files, and fails closed on inaccessible or ambiguous state.
+
+The available actions are:
+
+- `acquire`: requires `dispatcher_id`. The winner receives a unique 64-character token from the OS RNG. A retry or a different owner sees `held: true` but receives no token and cannot create a new grant.
+- `status`: optional `dispatcher_id`; reports free/held state and whether the caller matches the owner, plus any bound reviewer and creation state.
+- `bind_reviewer`: requires exact `dispatcher_id`, `token`, and `reviewer_id`. The reviewer is fixed on the first binding. An identical repeat is idempotent; a different reviewer or post-`begin_creation` binding is rejected.
+- `begin_creation`: requires exact owner credentials and bound `reviewer_id`. It may be granted only once; before the external creation call. Repeating the same action is an idempotent observation, not a second grant.
+- `release`: requires exact owner credentials. After `begin_creation`, `reviewer_id` must match exactly and `terminal_confirmed: true` must come explicitly from the caller. Before `begin_creation`, cancellation is possible only while no reviewer is bound and with `cancel_confirmed: true`. ghbrief does not inspect or verify OpenChamber.
+
+Before starting a review-session creation, bind the dispatcher and reviewer and reserve the lock. If creation status becomes uncertain, report `creation_started: true`; ghbrief retains the lock and never infers or releases it automatically. If no creation was started and the caller explicitly confirms cancellation with `cancel_confirmed: true`, the owner may cancel without a reviewer ID.
+
+Example:
+
+```json
+{"action":"acquire","checkout_path":"/authorized/app","expected_login":"reviewer-login","dispatcher_id":"dispatcher-42"}
+```
+
+```json
+{"action":"bind_reviewer","checkout_path":"/authorized/app","expected_login":"reviewer-login","dispatcher_id":"dispatcher-42","token":"<64-character token>","reviewer_id":"reviewer-42"}
+```
+
+```json
+{"action":"begin_creation","checkout_path":"/authorized/app","expected_host":"github.com","expected_login":"reviewer-login","dispatcher_id":"dispatcher-42","token":"<64-character token>","reviewer_id":"reviewer-42"}
+```
+
+```json
+{"action":"release","checkout_path":"/authorized/app","expected_host":"github.com","expected_login":"reviewer-login","dispatcher_id":"dispatcher-42","token":"<64-character token>","reviewer_id":"reviewer-42","terminal_confirmed":true}
+```
+
+The `checkout_path` is accepted only after successful `checkout_preflight` against configured authorized roots, canonical Git top-level/common-dir and authenticated identities. This MVP does not itself run GitHub operations, infer an OpenChamber terminal state, or verify that a process is still alive.
 
 ## `pr_review_bundle`
 
