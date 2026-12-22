@@ -141,25 +141,19 @@ fn ensure_confined_storage_root(common_dir: &Path, storage: &Path) -> Result<(),
     if storage.parent() != Some(common_dir) {
         return Err("Dispatch lock storage escaped the Git common directory.".into());
     }
-    match fs::symlink_metadata(storage) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err("Dispatch lock storage is not a real directory.".into());
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(storage)
-                .map_err(|_| "Could not create dispatch lock storage.".to_owned())?;
+    match fs::create_dir(storage) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure_directory_no_symlink(storage)?;
         }
         Err(error) => {
             return Err(format!(
-                "Could not inspect dispatch lock storage: {}.",
+                "Could not create dispatch lock storage: {}.",
                 error.kind()
             ));
         }
     }
-    reject_symlink_components(storage)?;
-    Ok(())
+    reject_symlink_components(storage)
 }
 
 fn validate_dispatcher(id: Option<&str>) -> Result<&str, String> {

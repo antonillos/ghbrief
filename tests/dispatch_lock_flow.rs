@@ -197,6 +197,12 @@ fn cross_process_acquire_helper() {
     fs::create_dir_all(&common).expect("create cross-process git common dir");
     let mut acquire = input(DispatchLockAction::Acquire, &common);
     acquire.dispatcher_id = Some(dispatcher);
+    eprintln!("ready");
+    let mut signal = String::new();
+    std::io::stdin()
+        .read_line(&mut signal)
+        .expect("wait for start");
+    assert_eq!(signal, "start\n");
     let result = dispatch_lock_at_common_dir(acquire, &common).expect("helper acquire");
     match result["status"].as_str() {
         Some("acquired") => println!("acquired"),
@@ -236,11 +242,23 @@ fn cross_process_acquire_is_atomic() {
             .spawn()
             .unwrap_or_else(|error| panic!("spawn helper {index}: {error}"));
 
-        let stdin = child.stdin.as_mut().expect("helper stdin");
-        stdin.write_all(b"ready\n").expect("write helper barrier");
-        stdin.flush().expect("flush helper barrier");
-        drop(child.stdin.take());
+        let mut ready = [0; 6];
+        child
+            .stderr
+            .as_mut()
+            .expect("helper stderr")
+            .read_exact(&mut ready)
+            .expect("wait for helper");
+        assert_eq!(&ready, b"ready\n");
         children.push((index, child));
+    }
+    for (_, child) in &mut children {
+        child
+            .stdin
+            .take()
+            .expect("helper stdin")
+            .write_all(b"start\n")
+            .expect("release helper");
     }
 
     let mut statuses = Vec::new();
@@ -286,6 +304,18 @@ fn cross_process_acquire_is_atomic() {
     let held = dispatch_lock_at_common_dir(status, &common).expect("status");
     assert_eq!(held["held"], true);
     fs::remove_dir_all(&fixture).expect("clean entire cross-process fixture");
+}
+
+#[test]
+fn regular_file_storage_is_rejected() {
+    let common = common_dir();
+    let storage = common.join("ghbrief-dispatch-lock");
+    fs::write(&storage, "keep").unwrap();
+    let status = input(DispatchLockAction::Status, &common);
+    let error = dispatch_lock_at_common_dir(status, &common).unwrap_err();
+    assert!(error.contains("not a directory"));
+    assert_eq!(fs::read_to_string(storage).unwrap(), "keep");
+    fs::remove_dir_all(common).unwrap();
 }
 
 #[cfg(unix)]
