@@ -234,7 +234,9 @@ Optional on both paths: `error_patterns` (1–10 entries replacing the default s
 
 Poll a pull request's current head with `{"owner":"octocat","repo":"example","number":42}`. Pass `expected_head_sha` to reject a snapshot after the head changes. The response includes `host`, `viewer`, `headSha`, GitHub's `mergeable` and `mergeStateStatus` enums, and the head's combined check rollup.
 
-`checks.completed` and `checks.total` count the check runs and commit statuses already visible to GitHub. `checks.state` is `pending`, `passing`, `failing`, or `noChecks`. A failing rollup can still have outstanding checks. Workflows that have yet to publish checks are outside these counts. Check the merge state separately when deciding whether to merge.
+`checks.rollupState` comes from GitHub’s GraphQL `statusCheckRollup`. `checks.total` counts its check runs and commit statuses, so it can differ from the REST check-run count. `checks.completed` includes cancelled checks. For example, GitHub can retain a cancellation from an earlier suite after a same-name check succeeds in another suite. If the rollup reports `FAILURE`, ghbrief reports `failing` even at 38/38 completed.
+
+`checks.state` is `pending`, `passing`, `failing`, or `noChecks`. A failing rollup can still have outstanding checks. Workflows that have yet to publish checks are outside these counts. Check the merge state separately when deciding whether to merge.
 
 Supply exactly one of `number` or `ref`. A branch, tag or SHA returns commit progress with null merge fields. For PRs, both `ci_status` and the initial `pr_review_bundle` include `isMergeable` (true, false or null while unknown) alongside the merge enums. Retained checks with an Actions run URL include `runId`.
 

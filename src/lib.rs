@@ -240,7 +240,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Read CI progress and verdict for a PR number or Git ref, with optional expected_head_sha. PRs include merge state.",
+        description = "Read GitHub's GraphQL statusCheckRollup for a PR number or Git ref, with optional expected_head_sha. Counts cover rollup contexts. Cancelled checks count as completed and can coexist with later successes. PRs include merge state.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn ci_status(&self, Parameters(input): Parameters<CiStatusInput>) -> CallToolResult {

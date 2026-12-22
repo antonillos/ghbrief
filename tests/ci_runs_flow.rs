@@ -251,6 +251,28 @@ async fn pr_ci_status_uses_rollup_totals_and_reports_merge_state() {
 }
 
 #[tokio::test]
+async fn pr_ci_status_preserves_failure_with_all_checks_completed() {
+    let mut pr = pr_snapshot("FAILURE", "CANCELLED", SHA);
+    pr["statusCheckRollup"]["contexts"] = json!({
+        "totalCount": 38,
+        "checkRunCountsByState": [
+            {"state": "SUCCESS", "count": 21},
+            {"state": "SKIPPED", "count": 15},
+            {"state": "CANCELLED", "count": 2}
+        ],
+        "statusContextCountsByState": []
+    });
+    let mock = pr_status_mock(pr);
+    let reply = ghbrief::ci_runs::ci_status_with_gh(pr_status_args(SHA), &mock.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["checks"],
+        json!({"state": "failing", "rollupState": "FAILURE", "completed": 38, "total": 38})
+    );
+}
+
+#[tokio::test]
 async fn pr_ci_status_rejects_mismatched_shas() {
     use ghbrief::ci_runs::ci_status_with_gh;
 
