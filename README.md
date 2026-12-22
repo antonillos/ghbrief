@@ -236,6 +236,8 @@ Poll a pull request's current head with `{"owner":"octocat","repo":"example","nu
 
 `checks.rollupState` comes from GitHub’s GraphQL `statusCheckRollup`. `checks.total` counts its check runs and commit statuses, so it can differ from the REST check-run count. `checks.completed` includes cancelled checks. For example, GitHub can retain a cancellation from an earlier suite after a same-name check succeeds in another suite. If the rollup reports `FAILURE`, ghbrief reports `failing` even at 38/38 completed.
 
+Both `ci_status` and `pr_review_bundle` expose this additional assessment for up to 100 contexts. Use `checks.effectiveState` as a diagnostic only. It follows the rollup verdict, except that a complete page with only superseded cancellations and otherwise successful, skipped or neutral checks can report `passing`. Each cancellation needs a successful higher run number for the same commit, app, workflow ID, event and check name. `checks.supersededCancellations` counts those matches or is null for incomplete pages. Consult the original rollup and required checks for merge decisions.
+
 `checks.state` is `pending`, `passing`, `failing`, or `noChecks`. A failing rollup can still have outstanding checks. Workflows that have yet to publish checks are outside these counts. Check the merge state separately when deciding whether to merge.
 
 Supply exactly one of `number` or `ref`. A branch, tag or SHA returns commit progress with null merge fields. For PRs, both `ci_status` and the initial `pr_review_bundle` include `isMergeable` (true, false or null while unknown) alongside the merge enums. Retained checks with an Actions run URL include `runId`.

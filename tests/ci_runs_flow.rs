@@ -237,7 +237,7 @@ async fn pr_ci_status_uses_rollup_totals_and_reports_merge_state() {
         assert_eq!(
             reply["checks"],
             json!({
-                "state":verdict,"rollupState":state,"completed":completed,"total":152
+                "state":verdict,"effectiveState":verdict,"supersededCancellations":null,"rollupState":state,"completed":completed,"total":152
             })
         );
     }
@@ -268,8 +268,48 @@ async fn pr_ci_status_preserves_failure_with_all_checks_completed() {
         .unwrap();
     assert_eq!(
         reply["checks"],
-        json!({"state": "failing", "rollupState": "FAILURE", "completed": 38, "total": 38})
+        json!({"state": "failing", "effectiveState":"failing", "supersededCancellations":null, "rollupState": "FAILURE", "completed": 38, "total": 38})
     );
+}
+
+#[tokio::test]
+async fn effective_status_requires_verified_later_success() {
+    let cancelled = json!({"__typename":"CheckRun","name":"qa","status":"COMPLETED",
+        "conclusion":"CANCELLED","checkSuite":{"commit":{"oid":SHA},"app":{"id":"a"},
+        "workflowRun":{"workflow":{"id":"w"},"event":"pull_request","runNumber":1}}});
+    for (path, value, expected) in [
+        ("/name", json!("qa"), "passing"),
+        ("/name", json!("other"), "failing"),
+        ("/checkSuite/app/id", json!("b"), "failing"),
+        ("/checkSuite/commit/oid", json!(OTHER), "failing"),
+        ("/checkSuite/workflowRun/workflow/id", json!("x"), "failing"),
+        ("/checkSuite/workflowRun/event", json!("push"), "failing"),
+        ("/checkSuite/workflowRun/runNumber", json!(1), "failing"),
+        ("/checkSuite", Value::Null, "failing"),
+        ("/conclusion", json!("FAILURE"), "failing"),
+    ] {
+        let mut later = cancelled.clone();
+        later["conclusion"] = json!("SUCCESS");
+        later["checkSuite"]["workflowRun"]["runNumber"] = json!(2);
+        *later.pointer_mut(path).unwrap() = value;
+        let mut pr = pr_snapshot("FAILURE", "CANCELLED", SHA);
+        pr["statusCheckRollup"]["contexts"] = json!({
+            "totalCount":2,"pageInfo":{"hasNextPage":false},"nodes":[cancelled,later],
+            "checkRunCountsByState":[{"state":"CANCELLED","count":1},{"state":later["conclusion"],"count":1}],
+            "statusContextCountsByState":[]
+        });
+        let mock = pr_status_mock(pr);
+        let reply = ghbrief::ci_runs::ci_status_with_gh(pr_status_args(SHA), &mock.0)
+            .await
+            .unwrap();
+        let checks = &reply["checks"];
+        assert_eq!(checks["state"], "failing");
+        assert_eq!(checks["effectiveState"], expected, "{path}");
+        assert_eq!(
+            checks["supersededCancellations"],
+            u64::from(expected == "passing")
+        );
+    }
 }
 
 #[tokio::test]

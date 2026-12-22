@@ -240,6 +240,21 @@ fn project_pr_sections(
             return Err("GitHub returned checks for a different PR head. Retry the review.".into());
         }
         let mut checks = commit["statusCheckRollup"].clone();
+        if checks.is_object() {
+            let state = match checks["state"].as_str() {
+                Some("SUCCESS") => "passing",
+                Some("FAILURE" | "ERROR") => "failing",
+                _ => "pending",
+            };
+            let contexts = checks["contexts"].take();
+            crate::effective_checks::annotate(
+                &mut checks,
+                &contexts,
+                commit["oid"].as_str().unwrap_or_default(),
+                state,
+            );
+            checks["contexts"] = contexts;
+        }
         compact_checks(&mut checks);
         pull.insert("checks".into(), checks);
     }
@@ -356,6 +371,9 @@ pub fn compact_checks(checks: &mut Value) {
         if let Some(outcome @ ("SKIPPED" | "SUCCESS")) = completed_check_outcome(node) {
             *summary.entry(outcome.to_owned()).or_default() += 1;
             return false;
+        }
+        if let Some(fields) = node.as_object_mut() {
+            fields.remove("checkSuite");
         }
         if let Some(id) = node["detailsUrl"].as_str().and_then(actions_run_id) {
             node["runId"] = json!(id);

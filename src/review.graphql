@@ -51,9 +51,10 @@ query(
             statusCheckRollup {
               state
               contexts(first: 100, after: $checks) {
+                totalCount
                 nodes {
                   __typename
-                  ... on CheckRun { name status conclusion detailsUrl }
+                  ... on CheckRun { name status conclusion detailsUrl checkSuite { app { id } commit { oid } workflowRun { runNumber event workflow { id } } } }
                   ... on StatusContext { context state targetUrl }
                 }
                 pageInfo { hasNextPage endCursor }

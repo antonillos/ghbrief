@@ -118,6 +118,12 @@ mod unix_cli_tests {
     }
 
     fn sample_head_fixture() -> Value {
+        let cancelled = json!({"__typename":"CheckRun","name":"qa","status":"COMPLETED",
+            "conclusion":"CANCELLED","checkSuite":{"commit":{"oid":HEAD_SHA},"app":{"id":"a"},
+            "workflowRun":{"workflow":{"id":"w"},"event":"pull_request","runNumber":1}}});
+        let mut success = cancelled.clone();
+        success["conclusion"] = json!("SUCCESS");
+        success["checkSuite"]["workflowRun"]["runNumber"] = json!(2);
         json!({
             "nodes": [{
                 "commit": {
@@ -125,10 +131,8 @@ mod unix_cli_tests {
                     "statusCheckRollup": {
                         "state": "FAILURE",
                         "contexts": {
-                            "nodes": [
-                                { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/1" },
-                                { "__typename": "CheckRun", "name": "e2e", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://example.com/2" }
-                            ],
+                            "totalCount": 2,
+                            "nodes": [success, cancelled],
                             "pageInfo": { "hasNextPage": false, "endCursor": null }
                         }
                     }
@@ -248,6 +252,9 @@ mod unix_cli_tests {
         );
         assert_eq!(pr["copilotReview"]["body"], "Newer review");
         assert_eq!(pr["reviewDecision"], "REVIEW_REQUIRED");
+        assert_eq!(pr["checks"]["state"], "FAILURE");
+        assert_eq!(pr["checks"]["effectiveState"], "passing");
+        assert_eq!(pr["checks"]["supersededCancellations"], 1);
         assert_eq!(pr["checks"]["contexts"]["summary"]["SUCCESS"], 1);
         assert_eq!(
             pr["checks"]["contexts"]["nodes"].as_array().unwrap().len(),

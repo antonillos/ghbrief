@@ -6,6 +6,7 @@ pub mod ci_logs;
 pub mod ci_runs;
 pub mod dispatch;
 pub mod dispatch_lock;
+mod effective_checks;
 pub mod gh;
 pub mod reconcile;
 pub mod review;
@@ -89,7 +90,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Read PR metadata, viewer repository permission, checks, linked issues and review threads, plus the changed-file list and a compacted unified diff on the initial page. Each section exposes a cursor when more entries exist.",
+        description = "Read PR metadata, viewer repository permission, checks, linked issues and review threads, plus the changed-file list and a compacted unified diff on the initial page. Each section exposes a cursor when more entries exist. checks.effectiveState discounts verified superseded cancellations. Check merge policy separately.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn pr_review_bundle(
@@ -240,7 +241,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Read GitHub's GraphQL statusCheckRollup for a PR number or Git ref, with optional expected_head_sha. Counts cover rollup contexts. Cancelled checks count as completed and can coexist with later successes. PRs include merge state.",
+        description = "Read GitHub's GraphQL statusCheckRollup for a PR number or Git ref, with optional expected_head_sha. Counts cover rollup contexts. Cancelled checks count as completed and can coexist with later successes. PRs include merge state. checks.effectiveState discounts verified superseded cancellations. Check merge policy separately.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     pub async fn ci_status(&self, Parameters(input): Parameters<CiStatusInput>) -> CallToolResult {

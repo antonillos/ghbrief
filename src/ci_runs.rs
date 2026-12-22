@@ -31,7 +31,13 @@ const STATUS_FIELDS: &str = r#"
 fragment Progress on StatusCheckRollup {
   commit { oid }
   state
-  contexts(first: 1) {
+  contexts(first: 100) {
+    pageInfo { hasNextPage }
+    nodes {
+      __typename
+      ... on CheckRun { name status conclusion checkSuite { app { id } commit { oid } workflowRun { runNumber event workflow { id } } } }
+      ... on StatusContext { state }
+    }
     totalCount
     checkRunCountsByState { state count }
     statusContextCountsByState { state count }
@@ -132,7 +138,9 @@ fn status_args(input: &CiStatusInput, host: &str) -> Result<Vec<String>, String>
 
 fn check_progress(rollup: &Value, sha: &str) -> Result<Value, String> {
     if rollup.is_null() {
-        return Ok(json!({"state": "noChecks", "rollupState": null, "completed": 0, "total": 0}));
+        return Ok(
+            json!({"state": "noChecks", "effectiveState": "noChecks", "supersededCancellations": 0, "rollupState": null, "completed": 0, "total": 0}),
+        );
     }
     if rollup["commit"]["oid"] != sha {
         return Err("Status rollup does not belong to the pull request head.".into());
@@ -152,9 +160,11 @@ fn check_progress(rollup: &Value, sha: &str) -> Result<Value, String> {
         (total, completed, Some("SUCCESS")) if completed == total => "passing",
         _ => "pending",
     };
-    Ok(json!({
+    let mut checks = json!({
         "state": state, "rollupState": rollup["state"], "completed": completed, "total": total,
-    }))
+    });
+    crate::effective_checks::annotate(&mut checks, contexts, sha, state);
+    Ok(checks)
 }
 
 fn completed_contexts(counts: &Value) -> u64 {
