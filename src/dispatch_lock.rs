@@ -13,6 +13,7 @@ use rmcp::schemars::{self, JsonSchema};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::checkout::{CheckoutPreflightConfig, CheckoutPreflightInput, checkout_preflight};
 
@@ -29,6 +30,7 @@ pub enum DispatchLockAction {
     BindReviewer,
     BeginCreation,
     Release,
+    Recover,
 }
 
 #[derive(Clone, Deserialize, JsonSchema)]
@@ -44,12 +46,19 @@ pub struct DispatchLockInput {
     pub reviewer_id: Option<String>,
     pub terminal_confirmed: Option<bool>,
     pub cancel_confirmed: Option<bool>,
+    /// Exact reservationId returned by status for administrative recovery.
+    pub expected_reservation_id: Option<String>,
+    /// Operator confirmed all dispatchers and reviewers stopped and no delivery is pending.
+    pub all_stopped_confirmed: Option<bool>,
+    /// Operator explicitly approved recovery of this reservation.
+    pub recovery_confirmed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct LockState {
     owner: String,
     token: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     reviewer_id: Option<String>,
     creation_started: bool,
 }
@@ -102,6 +111,7 @@ pub fn dispatch_lock_at_common_dir(
         DispatchLockAction::BindReviewer => bind_reviewer(&storage, &input),
         DispatchLockAction::BeginCreation => begin_creation(&storage, &input),
         DispatchLockAction::Release => release(&storage, &input),
+        DispatchLockAction::Recover => recover(&storage, &input),
     }
 }
 
@@ -353,6 +363,56 @@ fn unique_token() -> Result<String, String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn reservation_id(root: &Path, state: &LockState) -> Result<String, String> {
+    validate_token(Some(&state.token))?;
+    let mut digest = Sha256::new();
+    digest.update(b"ghbrief/dispatch-lock/v1\0");
+    digest.update(root.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(state.owner.as_bytes());
+    digest.update(state.token.as_bytes());
+    let bytes = digest.finalize();
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("r1-{hex}"))
+}
+
+fn validate_recovery(input: &DispatchLockInput) -> Result<&str, String> {
+    if input.token.is_some()
+        || input.reviewer_id.is_some()
+        || input.cancel_confirmed.is_some()
+        || input.terminal_confirmed.is_some()
+    {
+        return Err("Do not mix recovery with release credentials or flags.".into());
+    }
+    if input.all_stopped_confirmed != Some(true) || input.recovery_confirmed != Some(true) {
+        return Err("Explicit stop and administrative recovery confirmations are required.".into());
+    }
+    let expected = input
+        .expected_reservation_id
+        .as_deref()
+        .ok_or("expected_reservation_id is required.")?;
+    if std::env::var("GHBRIEF_RECOVER_RESERVATION").as_deref() != Ok(expected) {
+        return Err("Administrative recovery is not enabled for this reservation.".into());
+    }
+    Ok(expected)
+}
+
+fn recover(storage: &Path, input: &DispatchLockInput) -> Result<Value, String> {
+    let dispatcher = validate_dispatcher(input.dispatcher_id.as_deref())?;
+    let expected = validate_recovery(input)?;
+    with_exclusive_lock(storage, |root| {
+        let state = read_state(root)?.ok_or("No held reservation to recover.")?;
+        if state.owner != dispatcher || reservation_id(root, &state)? != expected {
+            return Err("Reservation or dispatcher changed. Stop and inspect status.".into());
+        }
+        if state.reviewer_id.is_some() || state.creation_started {
+            return Err("Recovery requires an unbound reservation before creation.".into());
+        }
+        remove_state(root)?;
+        Ok(json!({"status":"recovered","held":false,"reservationId":expected}))
+    })
+}
+
 fn status(storage: &Path, dispatcher_id: Option<&str>) -> Result<Value, String> {
     let dispatcher = dispatcher_id.map(str::trim).filter(|id| !id.is_empty());
     with_exclusive_lock(storage, |root| {
@@ -360,7 +420,7 @@ fn status(storage: &Path, dispatcher_id: Option<&str>) -> Result<Value, String> 
             return Ok(json!({"status":"free","held":false}));
         };
         Ok(
-            json!({"status":"held","held":true,"ownerMatches":dispatcher.is_some_and(|id| id==state.owner),"dispatcherId":state.owner,"reviewerId":state.reviewer_id,"creationStarted":state.creation_started}),
+            json!({"status":"held","held":true,"reservationId":reservation_id(root, &state)?,"ownerMatches":dispatcher.is_some_and(|id| id==state.owner),"dispatcherId":state.owner,"reviewerId":state.reviewer_id,"creationStarted":state.creation_started}),
         )
     })
 }
@@ -468,8 +528,14 @@ fn release_before_creation(
     dispatcher: &str,
     state: &LockState,
 ) -> Result<Value, String> {
-    if state.reviewer_id.is_some() || input.reviewer_id.is_some() {
+    if state.reviewer_id.is_some() {
         return Err("Cancellation is not allowed after reviewer binding; use begin_creation or terminal release.".into());
+    }
+    if input.reviewer_id.is_some() {
+        return Err(
+            "No reviewer is bound. To cancel, omit reviewer_id and set cancel_confirmed: true."
+                .into(),
+        );
     }
     if input.cancel_confirmed != Some(true) {
         return Err("Explicit caller cancellation confirmation is required.".into());

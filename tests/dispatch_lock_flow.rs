@@ -32,6 +32,9 @@ fn input(action: DispatchLockAction, common_dir: &std::path::Path) -> DispatchLo
         reviewer_id: None,
         terminal_confirmed: None,
         cancel_confirmed: None,
+        expected_reservation_id: None,
+        all_stopped_confirmed: None,
+        recovery_confirmed: None,
     }
 }
 
@@ -160,6 +163,82 @@ fn stale_owner_and_stale_token_cannot_mutate() {
 }
 
 #[test]
+fn administrative_recovery_is_scoped_to_one_unbound_reservation() {
+    use DispatchLockAction::*;
+    let common = common_dir();
+    let mut acquire = input(Acquire, &common);
+    acquire.dispatcher_id = Some("dispatcher-a".into());
+    let run = |request| dispatch_lock_at_common_dir(request, &common).unwrap();
+    let won = run(acquire.clone());
+    let held = run(input(Status, &common));
+    let id = held["reservationId"].as_str().unwrap();
+    assert!(id.starts_with("r1-"));
+    assert!(!held.to_string().contains(won["token"].as_str().unwrap()));
+    let mut request = input(Recover, &common);
+    request.dispatcher_id = acquire.dispatcher_id.clone();
+    request.expected_reservation_id = Some(id.into());
+    let reject = |request| dispatch_lock_at_common_dir(request, &common).unwrap_err();
+    assert!(reject(request.clone()).contains("confirmations"));
+    request.all_stopped_confirmed = Some(true);
+    assert!(reject(request.clone()).contains("confirmations"));
+    request.recovery_confirmed = Some(true);
+    assert!(reject(request.clone()).contains("not enabled"));
+    request.token = Some("unexpected".into());
+    assert!(reject(request).contains("mix recovery"));
+
+    run_recovery_process(&common, id, "success");
+    assert_eq!(run(input(Status, &common))["status"], "free");
+    let next = run(acquire);
+    run_recovery_process(&common, id, "changed");
+    let held = run(input(Status, &common));
+    let next_id = held["reservationId"].as_str().unwrap();
+    assert_ne!(id, next_id);
+    let mut bind = input(BindReviewer, &common);
+    bind.dispatcher_id = Some("dispatcher-a".into());
+    bind.token = Some(next["token"].as_str().unwrap().into());
+    bind.reviewer_id = Some("reviewer".into());
+    run(bind.clone());
+    run_recovery_process(&common, next_id, "unbound");
+    bind.action = BeginCreation;
+    run(bind);
+    run_recovery_process(&common, next_id, "unbound");
+    assert_eq!(run(input(Status, &common))["creationStarted"], true);
+    fs::remove_dir_all(common).unwrap();
+}
+
+fn run_recovery_process(common: &std::path::Path, id: &str, outcome: &str) {
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "isolated_recovery_request"])
+        .current_dir(common)
+        .env("GHBRIEF_RECOVER_RESERVATION", id)
+        .env("GHBRIEF_TEST_RECOVERY", outcome)
+        .status()
+        .unwrap();
+    assert!(result.success());
+}
+
+#[test]
+fn isolated_recovery_request() {
+    let Ok(outcome) = std::env::var("GHBRIEF_TEST_RECOVERY") else {
+        return;
+    };
+    let common = std::env::current_dir().unwrap();
+    let mut request = input(DispatchLockAction::Recover, &common);
+    request.expected_reservation_id = Some(std::env::var("GHBRIEF_RECOVER_RESERVATION").unwrap());
+    request.all_stopped_confirmed = Some(true);
+    request.recovery_confirmed = Some(true);
+    request.dispatcher_id = Some("wrong-owner".into());
+    assert!(dispatch_lock_at_common_dir(request.clone(), &common).is_err());
+    request.dispatcher_id = Some("dispatcher-a".into());
+    let result = dispatch_lock_at_common_dir(request, &common);
+    if outcome == "success" {
+        assert_eq!(result.unwrap()["status"], "recovered");
+    } else {
+        assert!(result.unwrap_err().contains(&outcome));
+    }
+}
+
+#[test]
 fn cancellation_before_begin_and_restart_persistence() {
     let common = common_dir();
     let mut acquire = input(DispatchLockAction::Acquire, &common);
@@ -176,6 +255,18 @@ fn cancellation_before_begin_and_restart_persistence() {
     let mut cancel = input(DispatchLockAction::Release, &common);
     cancel.dispatcher_id = Some("dispatcher-a".into());
     cancel.token = Some(token);
+    cancel.reviewer_id = Some("previous-reviewer".into());
+    cancel.terminal_confirmed = Some(true);
+    let error = dispatch_lock_at_common_dir(cancel.clone(), &common).expect_err("stale reviewer");
+    assert!(error.contains("No reviewer is bound"));
+    let status = input(DispatchLockAction::Status, &common);
+    let held = dispatch_lock_at_common_dir(status, &common).expect("still held");
+    assert_eq!(held["status"], "held");
+    assert!(held["reviewerId"].is_null());
+    assert_eq!(held["creationStarted"], false);
+
+    cancel.reviewer_id = None;
+    cancel.terminal_confirmed = None;
     cancel.cancel_confirmed = Some(true);
     let released = dispatch_lock_at_common_dir(cancel, &common).expect("cancel before begin");
     assert_eq!(released["status"], "released");

@@ -122,6 +122,35 @@ The available actions are:
 - `begin_creation`: requires exact owner credentials and bound `reviewer_id`. It may be granted only once; before the external creation call. Repeating the same action is an idempotent observation, not a second grant.
 - `release`: requires exact owner credentials. After `begin_creation`, `reviewer_id` must match exactly and `terminal_confirmed: true` must come explicitly from the caller. Before `begin_creation`, cancellation is possible only while no reviewer is bound and with `cancel_confirmed: true`. ghbrief does not inspect or verify OpenChamber.
 
+- `recover`: administrator-only recovery of an orphaned, unbound reservation before creation. Disabled by default.
+
+For ordinary cancellation use the latest acquisition token, omit `reviewer_id` and `terminal_confirmed`, and set `cancel_confirmed: true` only after confirming cancellation. If the token is uncertain, consult the original private acquisition result. Never guess tokens or delete lock files.
+
+#### Administrative recovery
+
+1. Stop all dispatchers and reviewers sharing the Git common directory and resolve uncertain deliveries. Only a human operator can confirm this. Scheduled jobs must never recover automatically.
+2. Repeat the verified preflight arguments on every call. Inspect `status` with the original dispatcher ID. Require `held: true`, `ownerMatches: true`, `reviewerId: null` and `creationStarted: false`. Record the exact `reservationId`. This public fingerprint covers the common storage path, dispatcher and acquisition token, including existing locks. Matching a dispatcher ID alone proves no authority.
+3. Obtain explicit operator approval for this exact reservation. Start a private maintenance MCP process with `GHBRIEF_RECOVER_RESERVATION` set to that fingerprint only. Any client with access to that process can submit confirmations. Never configure a shared server or let scheduled clients set the variable.
+4. Recheck status and stop on any change. Example request using the same verified checkout and identity:
+
+```json
+{
+  "action": "recover",
+  "checkout_path": "/absolute/path/to/checkout",
+  "expected_host": "github.com",
+  "expected_login": "operator",
+  "ssh_config_mode": "strict",
+  "dispatcher_id": "original-dispatcher",
+  "expected_reservation_id": "r1-<exact fingerprint from status>",
+  "all_stopped_confirmed": true,
+  "recovery_confirmed": true
+}
+```
+
+5. Require `status: recovered`, the same fingerprint and `held: false`. Shut down the maintenance process even on failure. Check `status: free` and `held: false` on the normal server before resuming. On errors or uncertain responses inspect status and stop for reconciliation. Never retry against a replacement reservation. Resume with a fresh acquisition and preserve review limits.
+
+#### Normal reservation lifecycle
+
 Before starting a review-session creation, bind the dispatcher and reviewer and reserve the lock. If creation status becomes uncertain, report `creation_started: true`; ghbrief retains the lock and never infers or releases it automatically. If no creation was started and the caller explicitly confirms cancellation with `cancel_confirmed: true`, the owner may cancel without a reviewer ID.
 
 Example:

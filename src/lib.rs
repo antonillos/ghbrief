@@ -142,7 +142,7 @@ impl Ghbrief {
     }
 
     #[tool(
-        description = "Acquire, inspect, bind a reviewer to, persistently begin creation once, or explicitly release a persistent per-repository serial dispatcher lock. Requires checkout preflight; release and cancellation require caller confirmation; ghbrief never verifies OpenChamber.",
+        description = "Acquire, inspect, bind a reviewer to, persistently begin creation once, or explicitly release a persistent per-repository serial dispatcher lock. Requires checkout preflight; release and cancellation require caller confirmation; recover requires server approval for the exact status reservationId, an unbound lock and explicit stop and recovery confirmations. ghbrief never verifies OpenChamber.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
