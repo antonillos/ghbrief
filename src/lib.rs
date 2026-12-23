@@ -14,6 +14,7 @@ pub mod review_changes;
 pub mod scan;
 pub mod triage;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use board::{BoardScanInput, board_scan};
 use checkout::{
     CheckoutPreflightConfig, CheckoutPreflightInput, checkout_preflight as run_checkout_preflight,
@@ -27,7 +28,12 @@ use dispatch_lock::{DispatchLockInput, dispatch_lock};
 use gh::{WhoamiInput, whoami_with_gh};
 use reconcile::{ReconcileInput, reconcile_verdict};
 use review::{ReviewInput, review_bundle};
-use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
+use rmcp::{
+    ServerHandler,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, Icon, ServerCapabilities, ServerConfig},
+    tool, tool_handler, tool_router,
+};
 use scan::{IssueDispatchScanInput, issue_dispatch_scan};
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -60,7 +66,23 @@ impl Ghbrief {
     }
 }
 
-#[tool_router(server_handler)]
+#[tool_handler]
+impl ServerHandler for Ghbrief {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        info.server_info.name = env!("CARGO_CRATE_NAME").into();
+        info.server_info.version = env!("CARGO_PKG_VERSION").into();
+        let icon = STANDARD.encode(include_bytes!("../mcp-icon.svg"));
+        info.server_info.icons = Some(vec![
+            Icon::new(format!("data:image/svg+xml;base64,{icon}"))
+                .with_mime_type("image/svg+xml")
+                .with_sizes(vec!["any".into()]),
+        ]);
+        info
+    }
+}
+
+#[tool_router]
 impl Ghbrief {
     #[tool(
         description = "Verify the active GitHub CLI account against the API viewer without a repository. Returns host and viewer.",

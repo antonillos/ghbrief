@@ -8,6 +8,7 @@ cognitive_complexity = "deny"
 too_many_lines = "deny"
 
 [dependencies]
+base64 = "0.23"
 getrandom = "0.4.3"
 rmcp = { version = "3", features = ["transport-io"] }
 rustix = { version = "1", features = ["fs"] }
